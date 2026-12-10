@@ -1,6 +1,4 @@
-//! Distance kernels with runtime SIMD dispatch. Every metric ships a portable scalar reference plus a
-//! hand-written SIMD path, selected once at construction: avx-512 on `x86_64` (via
-//! `is_x86_feature_detected!`) and NEON on `aarch64` (via `is_aarch64_feature_detected!`).
+//! Distance kernels with runtime SIMD dispatch.
 
 #[cfg(target_arch = "x86_64")]
 mod avx512;
@@ -10,10 +8,9 @@ mod neon;
 /// Distance/similarity metric over `f32` vectors of a fixed dimension.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Metric {
-    /// Squared Euclidean (L2^2). Monotone in L2, avoids the sqrt.
+    /// Squared Euclidean (L2^2).
     L2,
     /// Negative inner product, so that "smaller is closer" holds uniformly.
-    /// For normalized vectors this is order-equivalent to cosine distance.
     Ip,
 }
 
@@ -63,8 +60,7 @@ impl DistanceFn {
         }
     }
 
-    /// Distance between two equal-length vectors. Smaller is closer for both
-    /// metrics. Panics in debug builds on a length mismatch.
+    /// Distance between two equal-length vectors. Panics in debug builds on a length mismatch.
     #[inline]
     pub fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
         debug_assert_eq!(a.len(), b.len());

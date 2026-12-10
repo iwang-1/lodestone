@@ -22,7 +22,6 @@ fn build(n: usize, dim: usize, metric: Metric) -> (Hnsw, dataset::Corpus) {
     (idx, queries)
 }
 
-/// Bit-exact comparison of search results (ids and distances) over several `ef` values.
 fn assert_same_answers(a: &Hnsw, b: &Hnsw, queries: &dataset::Corpus) {
     for ef in [10, 40, 120] {
         for q in 0..queries.n {
@@ -62,7 +61,6 @@ fn inserts_after_load_build_the_same_graph() {
         assert_eq!(original.insert(corpus.get(i)), loaded.insert(corpus.get(i)));
     }
     assert_same_answers(&original, &loaded, &queries);
-    // Byte-identical files mean identical vectors, levels, and links, not just identical answers.
     let (pa, pb) = (tmp_path("grow-a.hnsw"), tmp_path("grow-b.hnsw"));
     original.save(&pa).unwrap();
     loaded.save(&pb).unwrap();
@@ -86,7 +84,6 @@ fn damaged_files_are_rejected_not_misread() {
     idx.save(&path).unwrap();
     let good = std::fs::read(&path).unwrap();
 
-    // Flip one bit at many positions spread through the file: header, vectors, links, trailer.
     let bad = tmp_path("damage-bad.hnsw");
     let step = (good.len() / 97).max(1);
     let mut checked = 0;
@@ -105,24 +102,19 @@ fn damaged_files_are_rejected_not_misread() {
     }
     assert!(checked >= 90);
 
-    // Truncation at several lengths.
     for len in [0, 4, 11, 12, good.len() / 2, good.len() - 1] {
         std::fs::write(&bad, &good[..len]).unwrap();
         assert!(Hnsw::load(&bad).is_err(), "truncated to {len} bytes loaded");
     }
 
-    // A different file type.
     std::fs::write(&bad, b"not an index file at all").unwrap();
     assert!(matches!(Hnsw::load(&bad), Err(PersistError::BadMagic)));
 
-    // A missing file is an I/O error.
     assert!(matches!(
         Hnsw::load(tmp_path("does-not-exist.hnsw")),
         Err(PersistError::Io(_))
     ));
 }
-
-// ---- IVF-PQ ----
 
 use lodestone::index::IvfPq;
 
@@ -179,7 +171,6 @@ fn ivfpq_damaged_files_are_rejected() {
     }
     std::fs::write(&bad, &good[..good.len() - 3]).unwrap();
     assert!(IvfPq::load(&bad).is_err());
-    // An HNSW file is not an IVF-PQ file.
     let (hnsw, _) = build(50, 8, Metric::L2);
     hnsw.save(&bad).unwrap();
     assert!(matches!(IvfPq::load(&bad), Err(PersistError::BadMagic)));

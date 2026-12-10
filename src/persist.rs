@@ -1,11 +1,7 @@
 //! On-disk index files: a small, versioned, little-endian binary format with a CRC-32 trailer.
 //!
-//! Layout of every file: `magic (8 bytes) | format version (u32) | body | crc32 (u32)`, where the CRC
-//! covers everything before it. Files are written to a temporary sibling, fsynced, and renamed into
-//! place, so a crash during `save` leaves either the old file or the new one, never a torn mix. Loading
-//! verifies the magic, the version, and the checksum before decoding, then validates every structural
-//! invariant of the decoded index, so a corrupt or truncated file is an error, not a panic or a wrong
-//! answer.
+//! Layout of every file: `magic (8 bytes) | format version (u32) | body | crc32 (u32)`, where the
+//! CRC covers everything before it.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -217,7 +213,6 @@ impl<'a> Decoder<'a> {
     pub fn f64(&mut self) -> Result<f64> {
         Ok(f64::from_le_bytes(self.take(8)?.try_into().expect("8")))
     }
-    /// A length as `usize`, rejecting values that cannot fit in the remaining bytes at `elem` bytes each.
     fn len(&mut self, elem: usize) -> Result<usize> {
         let n = self.u64()?;
         let remaining = (self.buf.len() - self.pos) as u64;

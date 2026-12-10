@@ -34,7 +34,6 @@ fn main() {
 
     let (corpus, queries) = dataset::clustered(dim, n, 64, n_queries, 0xC0FFEE);
 
-    // ---- exact oracle ----
     let mut brute = BruteForce::new(dim, metric);
     for i in 0..corpus.n {
         brute.add(corpus.get(i));
@@ -47,7 +46,6 @@ fn main() {
     let brute_qps = queries.n as f64 / brute_secs;
     println!("# exact brute-force oracle: {brute_qps:.0} QPS (parallel, full corpus scan)");
 
-    // ---- HNSW ----
     println!("\n## HNSW (m=16)  recall@{k} vs QPS");
     println!("| ef | recall@{k} | QPS (1 core) |");
     println!("|---:|---:|---:|");
@@ -63,7 +61,6 @@ fn main() {
         hnsw.backend_name()
     );
     {
-        // Persistence: save, reload, and confirm the reloaded index answers identically.
         let path =
             std::env::temp_dir().join(format!("lodestone-bench-{}.hnsw", std::process::id()));
         let t = Instant::now();
@@ -96,7 +93,6 @@ fn main() {
         println!("| {ef} | {:.4} | {qps:.0} |", r);
     }
 
-    // ---- IVF-PQ ----
     let nlist = 256usize;
     let m = 32usize; // 128/32 = 4 dims/subspace, 16x compression
     println!(
@@ -109,8 +105,6 @@ fn main() {
     let t_build = Instant::now();
     let ivf = {
         let mut ivf = IvfPq::train(dim, nlist, m, &corpus.data[..train_n * dim], metric, 0x1234);
-        // Exact re-rank of a 32x-k ADC shortlist recovers the recall raw PQ
-        // loses while keeping the compressed memory footprint.
         ivf.set_rerank_factor(32);
         for i in 0..corpus.n {
             ivf.add(i as u32, corpus.get(i));
@@ -120,7 +114,6 @@ fn main() {
     let ivf_build_secs = t_build.elapsed().as_secs_f64();
     eprintln!("ivfpq compression ratio: {:.1}x", ivf.compression_ratio());
     {
-        // Persistence: save, reload, and confirm the reloaded index answers identically.
         let path =
             std::env::temp_dir().join(format!("lodestone-bench-{}.ivfpq", std::process::id()));
         let t = Instant::now();

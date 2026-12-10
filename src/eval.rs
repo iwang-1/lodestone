@@ -1,10 +1,8 @@
-//! Recall measurement against the exact oracle. `recall@k` for a single query is `|approx_topk ∩
-//! exact_topk| / k`.
+//! Recall measurement against the exact oracle.
 
 use std::collections::HashSet;
 
 /// Mean recall@k of `approx` result lists against `exact` result lists.
-/// Both are slices of (id, distance); only ids are compared.
 pub fn recall_at_k(exact: &[Vec<(u32, f32)>], approx: &[Vec<(u32, f32)>], k: usize) -> f64 {
     assert_eq!(exact.len(), approx.len());
     if exact.is_empty() {

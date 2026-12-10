@@ -11,8 +11,6 @@ const DIMS: [usize; 17] = [
     1, 2, 3, 4, 5, 7, 15, 16, 17, 19, 31, 33, 64, 96, 127, 128, 768,
 ];
 
-/// The SIMD backend under test must be the host's, not the scalar fallback, on the architectures that
-/// have one; otherwise this file would only compare scalar against itself.
 #[test]
 fn simd_backend_selected_on_supported_arch() {
     let name = DistanceFn::new(Metric::L2).backend_name();
@@ -21,7 +19,6 @@ fn simd_backend_selected_on_supported_arch() {
     }
 }
 
-/// Returns the worst error under a combined absolute+relative tolerance.
 fn max_err(metric: Metric, dim: usize, trials: usize, rng: &mut Pcg64) -> f32 {
     let scalar = DistanceFn::scalar(metric);
     let simd = DistanceFn::new(metric);
@@ -45,7 +42,6 @@ fn max_err(metric: Metric, dim: usize, trials: usize, rng: &mut Pcg64) -> f32 {
 #[test]
 fn simd_matches_scalar_l2_all_dims() {
     let mut rng = Pcg64::seed_from_u64(0xD1FF);
-    // Sweep dims straddling the 4- and 16-lane boundaries to exercise every tail path.
     for dim in DIMS {
         let err = max_err(Metric::L2, dim, 200, &mut rng);
         assert!(

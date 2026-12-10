@@ -18,7 +18,7 @@ pub struct HnswParams {
     pub ef_construction: usize,
     /// Level-generation normalization factor (1 / ln(m)).
     pub ml: f64,
-    /// PRNG seed — construction is deterministic for a fixed seed + insert order.
+    /// PRNG seed - construction is deterministic for a fixed seed + insert order.
     pub seed: u64,
 }
 
@@ -34,8 +34,6 @@ impl HnswParams {
     }
 }
 
-/// A candidate (distance, node id) ordered so that a max-heap yields the
-/// farthest element at the top — the standard HNSW working-set discipline.
 #[derive(Copy, Clone, Debug)]
 struct Candidate {
     dist: f32,
@@ -62,7 +60,6 @@ impl Ord for Candidate {
     }
 }
 
-/// Min-heap wrapper (closest at top) via reversed ordering.
 #[derive(Copy, Clone)]
 struct MinCand(Candidate);
 impl PartialEq for MinCand {
@@ -209,7 +206,6 @@ impl Hnsw {
         id
     }
 
-    /// ef=1 greedy hop to the local minimum on one layer.
     fn greedy_descend(&self, entry: u32, query: &[f32], layer: usize) -> u32 {
         let mut curr = entry;
         let mut curr_d = self.d(curr, query);
@@ -229,7 +225,6 @@ impl Hnsw {
         }
     }
 
-    /// Beam search on one layer returning up to `ef` nearest, sorted ascending.
     fn search_layer(
         &self,
         query: &[f32],
@@ -282,8 +277,6 @@ impl Hnsw {
         out
     }
 
-    /// Neighbor-selection heuristic (Malkov & Yashunin Algorithm 4): keep a candidate only if it is closer
-    /// to the query than to any already-kept neighbor, which prunes redundant links within the same cluster.
     fn select_neighbors(&self, _query: &[f32], candidates: &[Candidate], m: usize) -> Vec<u32> {
         let mut result: Vec<u32> = Vec::with_capacity(m);
         // candidates are sorted ascending by distance to the query.
@@ -318,7 +311,6 @@ impl Hnsw {
         result
     }
 
-    /// Adds bidirectional links and prunes over-full neighbor lists.
     fn connect(&mut self, id: u32, neighbors: &[u32], layer: usize, max_conn: usize) {
         self.links[layer][id as usize] = neighbors.to_vec();
         for &nb in neighbors {
@@ -346,8 +338,7 @@ impl Hnsw {
         }
     }
 
-    /// Approximate k-nearest-neighbor search. `ef` bounds the beam width and
-    /// trades recall for latency; larger `ef` => higher recall, more work.
+    /// Approximate k-nearest-neighbor search.
     pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<(u32, f32)> {
         assert_eq!(query.len(), self.dim, "dimension mismatch");
         let entry = match self.entry_point {
@@ -367,17 +358,13 @@ impl Hnsw {
     }
 }
 
-// ---- Persistence ----
-
 const HNSW_MAGIC: &[u8; 8] = b"LDSTHNSW";
 const HNSW_FORMAT_VERSION: u32 = 1;
 
 use crate::persist::{metric_from_tag, metric_tag};
 
 impl Hnsw {
-    /// Write the index to `path` (atomically: temp file, fsync, rename). The file holds the vectors,
-    /// the graph, and the construction parameters, so [`Hnsw::load`] restores an index that answers
-    /// every query identically and, given the same subsequent inserts, grows identically.
+    /// Write the index to `path` (atomically: temp file, fsync, rename).
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> crate::persist::Result<()> {
         let mut e = crate::persist::Encoder::new(HNSW_MAGIC, HNSW_FORMAT_VERSION);
         e.u64(self.dim as u64);
@@ -408,10 +395,7 @@ impl Hnsw {
         e.write_atomic(path.as_ref())
     }
 
-    /// Read an index written by [`Hnsw::save`]. Verifies the magic, format version, and checksum, then
-    /// every structural invariant (vector count, one link slot per node per layer, neighbor ids in
-    /// range, levels consistent with the layers, entry point at the top layer). The distance backend
-    /// is re-detected for the loading host, so a file saved on one CPU loads on another.
+    /// Read an index written by [`Hnsw::save`].
     pub fn load(path: impl AsRef<std::path::Path>) -> crate::persist::Result<Hnsw> {
         use crate::persist::{Decoder, PersistError};
         let file = std::fs::read(path.as_ref())?;
@@ -520,7 +504,6 @@ mod persist_tests {
         idx
     }
 
-    /// Save a deliberately inconsistent index (checksum valid, structure not) and expect `Corrupt`.
     fn assert_rejected(idx: &Hnsw, name: &str) {
         let path =
             std::env::temp_dir().join(format!("lodestone-unit-{}-{name}.hnsw", std::process::id()));

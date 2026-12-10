@@ -179,7 +179,6 @@ fn nearest_centroid(sub: &[f32], book: &[f32], sub_dim: usize) -> usize {
     best
 }
 
-/// Lloyd's k-means on flat `sub_dim`-vectors; returns `k*sub_dim` centroids.
 fn kmeans(data: &[f32], sub_dim: usize, k: usize, iters: usize, rng: &mut Pcg64) -> Vec<f32> {
     let n = data.len() / sub_dim;
     // k-means++ style seeding simplified to a random distinct sample.

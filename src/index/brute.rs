@@ -1,5 +1,4 @@
-//! Exact brute-force index. This is the recall ground-truth oracle: HNSW and
-//! IVF-PQ recall@k is defined against the exact top-k this returns.
+//! Exact brute-force index.
 
 use crate::distance::{DistanceFn, Metric};
 use rayon::prelude::*;

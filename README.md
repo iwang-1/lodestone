@@ -6,8 +6,8 @@
 
 A from-scratch **vector search engine** in Rust for embedding retrieval and
 **RAG** workloads. It implements the two index families that back production
-**approximate nearest neighbor (ANN)** systems — an **HNSW** proximity graph and
-an **IVF-PQ** compressed inverted file — over **hand-written AVX-512 distance
+**approximate nearest neighbor (ANN)** systems - an **HNSW** proximity graph and
+an **IVF-PQ** compressed inverted file - over **hand-written AVX-512 distance
 kernels**, and measures search quality honestly on a **recall@k-vs-QPS** curve
 against an exact brute-force oracle. No FAISS, no BLAS: the graph, product
 quantizer, k-means, and SIMD kernels are all in-tree.
@@ -17,7 +17,7 @@ throughput is measured on a single core, while the exact brute-force baseline th
 speedups are taken against runs in parallel across all 48 vCPU. The two sides of
 the ratio therefore do not use the same number of cores:
 
-- **HNSW: 0.976 recall@10 at ~31,800 QPS** — about **33x** the exact
+- **HNSW: 0.976 recall@10 at ~31,800 QPS** - about **33x** the exact
   brute-force search at that recall, and **9–33x** across the 90%+ recall band,
   reaching **1.000 recall@10** at higher `ef`.
 - **IVF-PQ: 0.975 recall@10 with 16x-smaller vector codes** (product
@@ -26,8 +26,8 @@ the ratio therefore do not use the same number of cores:
   full-precision vectors in memory to do the re-ranking, so it is not a 16x
   reduction in the index's resident footprint.
 - **AVX-512 distance kernels** with runtime feature dispatch, differential-tested
-  against a scalar reference — to a combined absolute+relative tolerance, not
-  bit-for-bit — across a swept set of dimensions straddling the 16-lane boundary.
+  against a scalar reference - to a combined absolute+relative tolerance, not
+  bit-for-bit - across a swept set of dimensions straddling the 16-lane boundary.
 - **NEON distance kernels** for `aarch64` (Apple Silicon, AWS Graviton): on an
   Apple M3 Max they are **6.0–11.7x faster per distance call** than the scalar
   path across 128–1536 dimensions, cut HNSW construction from 30.3s to 8.9s, and
@@ -51,7 +51,7 @@ against a tuned production library.
 
 Retrieval infrastructure is the substrate under semantic search and RAG, and the
 interesting engineering is the recall/latency/memory trade-off: an exact scan is
-trivially 100% recall but scales linearly, so real systems approximate — and the
+trivially 100% recall but scales linearly, so real systems approximate - and the
 only honest way to talk about an ANN index is a **recall-vs-throughput curve
 measured against exact ground truth**. This repository is built around that
 measurement. The exact [`BruteForce`](src/index/brute.rs) index is the oracle;
@@ -73,7 +73,7 @@ figures. Full raw output:
 
 ![recall@10 vs single-core QPS for HNSW and IVF-PQ: HNSW holds 0.976 recall at ~31.8k QPS and reaches 1.0 at higher ef; IVF-PQ gives up recall for 16x-smaller codes.](docs/benchmark.png)
 
-### HNSW (graph index, `m=16`) — recall@10 vs QPS
+### HNSW (graph index, `m=16`) - recall@10 vs QPS
 
 | `ef` | recall@10 | QPS (1 core) |
 |---:|---:|---:|
@@ -88,7 +88,7 @@ parallel across the host's 48 vCPU. HNSW on **one** core matches that exact
 recall (1.0000) at 8,898–13,514 QPS, and trades recall for throughput above
 that: 0.9964 at 20,946 QPS and 0.8996 at 47,335 QPS.
 
-### IVF-PQ (compressed index, `nlist=256`, `m=32`) — recall@10 vs QPS
+### IVF-PQ (compressed index, `nlist=256`, `m=32`) - recall@10 vs QPS
 
 | `nprobe` | recall@10 | QPS (1 core) |
 |---:|---:|---:|
@@ -99,16 +99,16 @@ that: 0.9964 at 20,946 QPS and 0.8996 at 47,335 QPS.
 | 32 | 0.9747 |  1,229 |
 
 Product quantization codes each 128-d vector into 32 bytes instead of 512
-(**16x smaller** — `compression_ratio()` reports `16.0x` in the raw output);
+(**16x smaller** - `compression_ratio()` reports `16.0x` in the raw output);
 the top-k is then re-scored with exact full-precision distances over an ADC
 shortlist of `32 * k` candidates (320 at `k=10`). This repository does not
 measure the pure-ADC ranking, so the recall that re-ranking recovers relative to
-un-re-ranked PQ is not quantified here — `set_rerank_factor(0)` in
+un-re-ranked PQ is not quantified here - `set_rerank_factor(0)` in
 [`ivfpq.rs`](src/index/ivfpq.rs) exposes that comparison but no committed run
 uses it.
 
 `nprobe` bounds how many of the 256 inverted-list cells are scanned. Recall
-climbs to 0.9748 at `nprobe=8` and then flattens — `nprobe=16` and `32` buy no
+climbs to 0.9748 at `nprobe=8` and then flattens - `nprobe=16` and `32` buy no
 additional recall (0.9747, a hair lower) while dropping throughput by 1.8x and
 3.3x, so on this corpus `nprobe=8` is the knee. At `nprobe=1` only 1 of 256 cells
 is visited, so most true neighbors are never candidates and recall falls to
@@ -184,9 +184,9 @@ the reloaded index. (HNSW build time varies between sessions on this host: 8.0�
 version, a little-endian body, and a CRC-32 over everything before it. `save`
 writes a temporary sibling, fsyncs it, and renames it into place, so a crash
 mid-save leaves the previous file intact. `load` checks the magic, version, and
-checksum, then every structural invariant — vector count, one link slot per
+checksum, then every structural invariant - vector count, one link slot per
 node per layer, neighbor ids in range, levels consistent with the layer count,
-entry point on the top layer — so a damaged file returns an error instead of a
+entry point on the top layer - so a damaged file returns an error instead of a
 panic or wrong neighbors. Construction draws exactly one random level per
 insert, so `load` replays that many draws to restore the generator: inserting
 after a reload builds the same graph, byte for byte, as never saving at all.
@@ -226,22 +226,22 @@ posting list, since search and re-ranking index the full-precision store by id.
                               (runtime dispatch, scalar oracle fallback)
 ```
 
-- **[`distance`](src/distance/)** — L2 and inner-product kernels. On `x86_64`
+- **[`distance`](src/distance/)** - L2 and inner-product kernels. On `x86_64`
   the AVX-512 path processes 16 `f32` lanes per fused-multiply-add with a masked
   tail load for any dimension, selected once via `is_x86_feature_detected!`. On
   `aarch64` the NEON path runs four independent 4-lane fused-multiply-add
   accumulators, then a 4-lane loop and a scalar loop for the tail. The scalar
   path is the differential-test oracle; setting `LODESTONE_FORCE_SCALAR=1`
   selects it at runtime for benchmarking.
-- **[`index::Hnsw`](src/index/hnsw.rs)** — Malkov & Yashunin (2018): multi-layer
+- **[`index::Hnsw`](src/index/hnsw.rs)** - Malkov & Yashunin (2018): multi-layer
   proximity graph, exponentially-decaying level assignment, greedy descent
   through upper layers, `ef`-width beam search on layer 0, and the paper's
-  neighbor-selection heuristic (Algorithm 4) — which prunes links to candidates
+  neighbor-selection heuristic (Algorithm 4) - which prunes links to candidates
   already covered by a kept neighbor, the paper's mechanism for keeping the graph
   navigable on clustered data. Plain nearest-M is not implemented here, so this
   repository does not measure the difference between the two.
 - **[`index::IvfPq`](src/index/ivfpq.rs)** + **[`quant::ProductQuantizer`](src/quant/pq.rs)**
-  — Jégou et al. (2011): coarse k-means quantizer feeding inverted lists of PQ
+  - Jégou et al. (2011): coarse k-means quantizer feeding inverted lists of PQ
   codes, Asymmetric Distance Computation (ADC) via a per-query lookup table, and
   optional exact re-ranking of the shortlist.
 
@@ -250,7 +250,7 @@ posting list, since search and re-ranking index the full-precision store by id.
 Requirements: Rust 1.89 or newer (the committed runs used `rustc` 1.95.0 on the
 Xeon and 1.94.1 on the M3 Max). The SIMD backend is auto-detected at runtime:
 AVX-512 on `x86_64`, NEON on `aarch64`. On an `x86_64` host without AVX-512 the
-scalar kernels are used and every test still passes — but the differential test
+scalar kernels are used and every test still passes - but the differential test
 then compares the scalar path against itself, so it only proves anything about
 a SIMD backend on a host that has one. `backend_name()` prints which path was
 selected.
@@ -305,7 +305,7 @@ Use the first when changing index traversal or re-ranking. Use the second when c
   for both metrics, the host's SIMD kernels (AVX-512 or NEON) agree with the
   scalar reference over 200 random vector pairs at each of 17 dimensions chosen
   to straddle the 4- and 16-lane boundaries and exercise every tail path (1, 2,
-  3, 4, 5, 7, 15, 16, 17, 19, 31, 33, 64, 96, 127, 128, 768) — a swept set, not
+  3, 4, 5, 7, 15, 16, 17, 19, 31, 33, 64, 96, 127, 128, 768) - a swept set, not
   every dimension. On `aarch64` a separate test asserts that the NEON backend
   was actually selected, so the comparison cannot silently degrade to scalar
   against scalar. Agreement is under a
@@ -334,7 +334,7 @@ Use the first when changing index traversal or re-ranking. Use the second when c
   re-rank the ADC shortlist.
 - Incremental insert *is* supported ([`Hnsw::insert`](src/index/hnsw.rs),
   [`IvfPq::add`](src/index/ivfpq.rs) after `train`), but there is no delete,
-  update, or compaction, and no concurrent writers — inserts take `&mut self`
+  update, or compaction, and no concurrent writers - inserts take `&mut self`
   with no interior locking, so writes are exclusive by construction. `IvfPq::add`
   further requires densely increasing ids because the re-rank store is indexed
   by id.
@@ -345,8 +345,8 @@ Use the first when changing index traversal or re-ranking. Use the second when c
   distributed vector database.
 - k-means uses random-sample seeding rather than k-means++, and a fixed
   iteration budget (15 for the PQ codebooks, 10 for the coarse quantizer, each
-  with early exit on a stable assignment); codebook quality — and thus IVF-PQ
-  recall — is bounded by that choice.
+  with early exit on a stable assignment); codebook quality - and thus IVF-PQ
+  recall - is bounded by that choice.
 - The `ef=128` and `ef=256` rows report recall@10 of exactly 1.0000 against the
   oracle on this corpus. That is a measurement on 1,000 queries over 50,000
   seeded clustered vectors, not a guarantee: HNSW is approximate and gives no

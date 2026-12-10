@@ -1,9 +1,8 @@
 //! Kernel microbenchmark: nanoseconds per distance call for the portable scalar reference and the
 //! host's SIMD backend, across common embedding dimensions. Prints a markdown table.
 //!
-//! Each measurement computes distances from one query to a pool of vectors that fits in L1/L2 cache,
-//! repeated until at least 200 ms have elapsed, and reports the best of 5 runs. It measures the
-//! arithmetic of the kernel, not memory bandwidth.
+//! Each measurement computes distances from one query to a pool of vectors that fits in L1/L2
+//! cache, repeated until at least 200 ms have elapsed, and reports the best of 5 runs.
 
 use lodestone::distance::{DistanceFn, Metric};
 use rand::Rng;

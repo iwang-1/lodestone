@@ -1,8 +1,7 @@
 //! Hand-written NEON distance kernels (`aarch64`).
 //!
 //! The main loop handles 16 floats per iteration in four independent 4-lane accumulators, so
-//! consecutive fused multiply-adds do not wait on each other. A 4-lane loop and a scalar loop handle
-//! the remaining elements.
+//! consecutive fused multiply-adds do not wait on each other.
 
 use super::Metric;
 use std::arch::aarch64::*;

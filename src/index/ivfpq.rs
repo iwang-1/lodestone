@@ -65,8 +65,7 @@ impl IvfPq {
         }
     }
 
-    /// Sets how many ADC candidates (as a multiple of k) are exact-re-ranked.
-    /// `0` disables re-ranking (pure ADC). Default 8.
+    /// Sets how many ADC candidates (as a multiple of k) are exact-re-ranked. Default 8.
     pub fn set_rerank_factor(&mut self, f: usize) {
         self.rerank_factor = f;
     }
@@ -167,7 +166,6 @@ impl IvfPq {
     }
 }
 
-/// Lloyd's k-means over full `dim`-vectors, refining `centroids` in place.
 fn lloyd_full(
     data: &[f32],
     dim: usize,
@@ -221,8 +219,6 @@ fn lloyd_full(
     }
 }
 
-// ---- Persistence ----
-
 const IVFPQ_MAGIC: &[u8; 8] = b"LDSTIVPQ";
 const IVFPQ_FORMAT_VERSION: u32 = 1;
 
@@ -249,9 +245,7 @@ impl IvfPq {
         e.write_atomic(path.as_ref())
     }
 
-    /// Read an index written by [`IvfPq::save`]. Verifies the magic, format version, and checksum, then
-    /// the structure search relies on: centroid and codebook shapes, one PQ code of `m` bytes per posting,
-    /// every vector id in `0..n` appearing in exactly one posting list, and a full-precision row for each.
+    /// Read an index written by [`IvfPq::save`].
     pub fn load(path: impl AsRef<std::path::Path>) -> crate::persist::Result<IvfPq> {
         use crate::persist::{Decoder, PersistError::Corrupt};
         let file = std::fs::read(path.as_ref())?;

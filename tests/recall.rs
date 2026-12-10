@@ -52,8 +52,6 @@ fn ivfpq_high_nprobe_recovers_topk() {
     for i in 0..corpus.n {
         ivf.add(i as u32, corpus.get(i));
     }
-    // Scanning all cells removes the coarse-miss term; remaining loss is PQ
-    // approximation only. Should still recover a solid majority of top-k.
     let approx: Vec<Vec<(u32, f32)>> = (0..queries.n)
         .map(|q| ivf.search(queries.get(q), k, 64))
         .collect();

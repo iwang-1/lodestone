@@ -12,14 +12,12 @@ pub unsafe fn distance(metric: Metric, a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Horizontal sum of a 512-bit register of 16 f32 lanes.
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn hsum(v: __m512) -> f32 {
     _mm512_reduce_add_ps(v)
 }
 
-/// Builds a mask covering the low `rem` lanes (rem in 0..16).
 #[inline]
 fn tail_mask(rem: usize) -> __mmask16 {
     debug_assert!(rem < 16);
