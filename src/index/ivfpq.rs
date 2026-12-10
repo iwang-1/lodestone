@@ -38,7 +38,6 @@ impl IvfPq {
         assert!(n >= nlist, "need >= nlist training vectors");
         let mut rng = Pcg64::seed_from_u64(seed);
 
-        // Coarse quantizer: random-sample seeded k-means over full vectors.
         let mut idx: Vec<usize> = (0..n).collect();
         idx.shuffle(&mut rng);
         let mut coarse = vec![0.0f32; nlist * dim];
@@ -109,7 +108,6 @@ impl IvfPq {
         let cell = self.nearest_cell(v);
         let codes = self.pq.encode(v);
         self.lists[cell].push((id, codes));
-        // raw store is dense by id; ids are added in order in the bench/tests.
         debug_assert_eq!(self.raw.len(), id as usize * self.dim);
         self.raw.extend_from_slice(v);
         self.n += 1;
@@ -118,7 +116,6 @@ impl IvfPq {
     /// Searches the `nprobe` nearest cells.
     pub fn search(&self, query: &[f32], k: usize, nprobe: usize) -> Vec<(u32, f32)> {
         assert_eq!(query.len(), self.dim);
-        // Rank coarse cells by distance to the query.
         let mut cells: Vec<(usize, f32)> = (0..self.nlist)
             .map(|c| {
                 let cent = &self.coarse[c * self.dim..(c + 1) * self.dim];
@@ -146,7 +143,6 @@ impl IvfPq {
             return scored;
         }
 
-        // Exact re-rank of the ADC shortlist.
         let shortlist = (self.rerank_factor * k).min(scored.len());
         let mut exact: Vec<(u32, f32)> = scored[..shortlist]
             .iter()

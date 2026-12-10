@@ -52,7 +52,6 @@ impl PartialOrd for Candidate {
 }
 impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Max-heap on distance; break ties by id for determinism.
         self.dist
             .partial_cmp(&other.dist)
             .unwrap_or(Ordering::Equal)
@@ -134,7 +133,6 @@ impl Hnsw {
     }
 
     fn random_level(&mut self) -> usize {
-        // level = floor(-ln(U) * ml), U in (0,1].
         let u: f64 = self.rng.gen_range(f64::MIN_POSITIVE..1.0);
         (-u.ln() * self.params.ml).floor() as usize
     }
@@ -152,7 +150,6 @@ impl Hnsw {
         while self.links.len() <= level {
             self.links.push(vec![Vec::new(); id as usize]);
         }
-        // Every layer carries exactly one slot per node id; push this node's.
         for l in 0..self.links.len() {
             debug_assert!(self.links[l].len() == id as usize);
             self.links[l].push(Vec::new());
@@ -167,7 +164,6 @@ impl Hnsw {
             Some(e) => e,
         };
 
-        // Phase 1: greedy descent from the top down to level+1, ef=1.
         let mut curr = entry;
         let mut l = self.max_layer;
         while l > level {
@@ -178,8 +174,6 @@ impl Hnsw {
             l -= 1;
         }
 
-        // Phase 2: at each layer from min(level, max_layer) down to 0, run a
-        // full ef_construction search and connect via the heuristic.
         let start_layer = level.min(self.max_layer);
         let mut ep = vec![curr];
         for l in (0..=start_layer).rev() {
@@ -191,7 +185,6 @@ impl Hnsw {
             };
             let selected = self.select_neighbors(vector, &found, max_conn);
             self.connect(id, &selected, l, max_conn);
-            // carry the found set forward as the next layer's entry points
             found.truncate(self.params.ef_construction);
             ep = found.iter().map(|c| c.id).collect();
             if ep.is_empty() {
@@ -233,7 +226,6 @@ impl Hnsw {
         layer: usize,
     ) -> Vec<Candidate> {
         let mut visited = vec![false; self.len()];
-        // candidates: min-heap (closest first); results: max-heap (farthest at top).
         let mut candidates: BinaryHeap<MinCand> = BinaryHeap::new();
         let mut results: BinaryHeap<Candidate> = BinaryHeap::new();
 
@@ -279,14 +271,12 @@ impl Hnsw {
 
     fn select_neighbors(&self, _query: &[f32], candidates: &[Candidate], m: usize) -> Vec<u32> {
         let mut result: Vec<u32> = Vec::with_capacity(m);
-        // candidates are sorted ascending by distance to the query.
         for c in candidates {
             if result.len() >= m {
                 break;
             }
             let mut keep = true;
             for &r in &result {
-                // distance(candidate, kept) vs distance(candidate, query)
                 let d_cr = self.dist.distance(self.vec_of(c.id), self.vec_of(r));
                 if d_cr < c.dist {
                     keep = false;
@@ -297,7 +287,6 @@ impl Hnsw {
                 result.push(c.id);
             }
         }
-        // If the heuristic was too aggressive, backfill with nearest remaining.
         if result.len() < m {
             for c in candidates {
                 if result.len() >= m {
@@ -319,7 +308,6 @@ impl Hnsw {
             }
             self.links[layer][nb as usize].push(id);
             if self.links[layer][nb as usize].len() > max_conn {
-                // Re-select the neighbor's links against itself.
                 let base = nb;
                 let base_vec_start = base as usize * self.dim;
                 let base_vec: Vec<f32> =
@@ -475,8 +463,6 @@ impl Hnsw {
             return Err(corrupt(format!("max layer {max_layer} of {n_layers}")));
         }
 
-        // Construction draws exactly one level per insert, so replaying `n` draws puts the generator
-        // where it was when the index was saved.
         let mut index = Hnsw::new(dim, metric, params);
         for _ in 0..n {
             index.random_level();

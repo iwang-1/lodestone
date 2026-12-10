@@ -81,7 +81,6 @@ impl DistanceFn {
 }
 
 fn detect_backend() -> Backend {
-    // Benchmarking escape hatch: compare the SIMD path against scalar on the same host.
     if std::env::var_os("LODESTONE_FORCE_SCALAR").is_some_and(|v| v == "1") {
         return Backend::Scalar;
     }
@@ -130,7 +129,6 @@ mod tests {
         let d = DistanceFn::scalar(Metric::L2);
         let a = [1.0, 2.0, 3.0];
         let b = [4.0, 6.0, 8.0];
-        // 3^2 + 4^2 + 5^2 = 9 + 16 + 25 = 50
         assert!((d.distance(&a, &b) - 50.0).abs() < 1e-4);
     }
 
@@ -139,7 +137,6 @@ mod tests {
         let d = DistanceFn::scalar(Metric::Ip);
         let a = [1.0, 2.0, 3.0];
         let b = [4.0, 5.0, 6.0];
-        // -(4 + 10 + 18) = -32
         assert!((d.distance(&a, &b) + 32.0).abs() < 1e-4);
     }
 }

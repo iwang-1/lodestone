@@ -153,7 +153,6 @@ impl Encoder {
         }
         fs::rename(tmp, path)?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            // Make the rename itself durable. Not supported on every platform; ignore failures there.
             if let Ok(d) = File::open(dir) {
                 let _ = d.sync_all();
             }

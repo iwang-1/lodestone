@@ -29,7 +29,6 @@ pub fn clustered(
 ) -> (Corpus, Corpus) {
     let mut rng = Pcg64::seed_from_u64(seed);
 
-    // Cluster centers spread across a hypercube.
     let mut centers = vec![0.0f32; n_clusters * dim];
     for v in centers.iter_mut() {
         *v = rng.gen_range(-5.0..5.0);
@@ -40,7 +39,6 @@ pub fn clustered(
         let c = rng.gen_range(0..n_clusters);
         let mut p = vec![0.0f32; dim];
         for j in 0..dim {
-            // Box-Muller for a standard normal, scaled by sigma.
             let u1: f32 = rng.gen_range(f32::MIN_POSITIVE..1.0);
             let u2: f32 = rng.gen_range(0.0..1.0);
             let g = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();

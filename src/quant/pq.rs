@@ -73,7 +73,6 @@ impl ProductQuantizer {
 
         let mut codebooks = Vec::with_capacity(m);
         for s in 0..m {
-            // Gather the s-th subvector of every training point.
             let mut sub: Vec<f32> = Vec::with_capacity(n * sub_dim);
             for i in 0..n {
                 let off = i * dim + s * sub_dim;
@@ -181,7 +180,6 @@ fn nearest_centroid(sub: &[f32], book: &[f32], sub_dim: usize) -> usize {
 
 fn kmeans(data: &[f32], sub_dim: usize, k: usize, iters: usize, rng: &mut Pcg64) -> Vec<f32> {
     let n = data.len() / sub_dim;
-    // k-means++ style seeding simplified to a random distinct sample.
     let mut idx: Vec<usize> = (0..n).collect();
     idx.shuffle(rng);
     let mut centroids = vec![0.0f32; k * sub_dim];
@@ -192,7 +190,6 @@ fn kmeans(data: &[f32], sub_dim: usize, k: usize, iters: usize, rng: &mut Pcg64)
 
     let mut assign = vec![0usize; n];
     for _ in 0..iters {
-        // Assignment step.
         let mut changed = false;
         for i in 0..n {
             let v = &data[i * sub_dim..(i + 1) * sub_dim];
@@ -202,7 +199,6 @@ fn kmeans(data: &[f32], sub_dim: usize, k: usize, iters: usize, rng: &mut Pcg64)
                 changed = true;
             }
         }
-        // Update step.
         let mut sums = vec![0.0f32; k * sub_dim];
         let mut counts = vec![0usize; k];
         for i in 0..n {
