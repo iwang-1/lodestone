@@ -18,7 +18,7 @@ pub struct IvfPq {
     lists: Vec<Vec<(u32, Vec<u8>)>>,
     /// Full-precision vectors kept for optional exact re-ranking of the ADC shortlist (the standard ivfpq+R
     /// recall recovery).
-    raw: Vec<f32>,
+    raw: Option<Vec<f32>>,
     /// Multiplier on k for the ADC shortlist before exact re-ranking.
     rerank_factor: usize,
     n: usize,
@@ -58,21 +58,44 @@ impl IvfPq {
             nlist,
             pq,
             lists: vec![Vec::new(); nlist],
-            raw: Vec::new(),
+            raw: Some(Vec::new()),
             rerank_factor: 8,
             n: 0,
         }
     }
 
+    /// Permanently drop the full-precision vectors and rank by approximate
+    /// distances alone. Call immediately after training to avoid ever storing
+    /// raw vectors, or after indexing to export a smaller deployment copy.
+    #[must_use]
+    pub fn into_codes_only(mut self) -> Self {
+        self.raw = None;
+        self.rerank_factor = 0;
+        self
+    }
+
+    /// Whether this index can re-rank candidates using full-precision vectors.
+    pub fn stores_vectors(&self) -> bool {
+        self.raw.is_some()
+    }
+
     /// Sets how many ADC candidates (as a multiple of k) are exact-re-ranked. Default 8.
+    /// A zero factor disables re-ranking without dropping the vectors.
+    ///
+    /// # Panics
+    /// A codes-only index cannot enable exact re-ranking.
     pub fn set_rerank_factor(&mut self, f: usize) {
+        assert!(
+            f == 0 || self.stores_vectors(),
+            "exact re-ranking requires raw vectors"
+        );
         self.rerank_factor = f;
     }
 
     #[inline]
     fn raw_of(&self, id: u32) -> &[f32] {
         let i = id as usize * self.dim;
-        &self.raw[i..i + self.dim]
+        &self.raw.as_ref().expect("raw vectors for exact re-ranking")[i..i + self.dim]
     }
 
     pub fn len(&self) -> usize {
@@ -83,6 +106,7 @@ impl IvfPq {
         self.n == 0
     }
 
+    /// Vector payload ratio only. Excludes IDs, metadata, centroids and any raw copy.
     pub fn compression_ratio(&self) -> f32 {
         self.pq.compression_ratio()
     }
@@ -102,20 +126,93 @@ impl IvfPq {
     }
 
     /// Adds a vector: assign to nearest coarse cell, store its PQ code, and
-    /// (for re-ranking) keep the full-precision vector by id.
+    /// keep the full-precision vector unless this index is codes-only.
+    ///
+    /// # Panics
+    /// IDs must be dense, starting at zero. The vector length must match the index dimension.
     pub fn add(&mut self, id: u32, v: &[f32]) {
         assert_eq!(v.len(), self.dim);
+        assert_eq!(
+            id as usize, self.n,
+            "expected the next sequential vector ID"
+        );
         let cell = self.nearest_cell(v);
         let codes = self.pq.encode(v);
         self.lists[cell].push((id, codes));
-        debug_assert_eq!(self.raw.len(), id as usize * self.dim);
-        self.raw.extend_from_slice(v);
+        if let Some(raw) = self.raw.as_mut() {
+            raw.extend_from_slice(v);
+        }
         self.n += 1;
     }
 
     /// Searches the `nprobe` nearest cells.
     pub fn search(&self, query: &[f32], k: usize, nprobe: usize) -> Vec<(u32, f32)> {
+        self.search_filtered(query, k, nprobe, |_| true)
+    }
+
+    /// Apply an ID predicate within the probed cells *before* computing
+    /// distances or truncating the shortlist. Fewer than k hits are possible
+    /// if the probed cells contain too few eligible postings.
+    pub fn search_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        nprobe: usize,
+        accept: impl FnMut(u32) -> bool,
+    ) -> Vec<(u32, f32)> {
+        let limit = self.rerank_factor.max(1).saturating_mul(k);
+        let mut hits = self.shortlist(query, limit, nprobe, accept);
+        if self.rerank_factor > 0 {
+            self.rerank(&mut hits, query, |id| self.raw_of(id));
+        }
+        hits.sort_unstable_by(hit_order);
+        hits.truncate(k);
+        hits
+    }
+
+    /// Fetch up to `candidates` originals from a separate vector store by ID
+    /// and re-rank with this index's metric. Works with either storage mode.
+    /// Each vector must correspond to the one used to encode that ID.
+    /// Fewer than k hits are returned if the candidate budget is smaller.
+    pub fn search_with_vectors<'a>(
+        &self,
+        query: &[f32],
+        k: usize,
+        nprobe: usize,
+        candidates: usize,
+        fetch: impl FnMut(u32) -> &'a [f32],
+    ) -> Vec<(u32, f32)> {
+        let mut hits = self.shortlist(query, if k == 0 { 0 } else { candidates }, nprobe, |_| true);
+        self.rerank(&mut hits, query, fetch);
+        hits.sort_unstable_by(hit_order);
+        hits.truncate(k);
+        hits
+    }
+
+    fn rerank<'a>(
+        &self,
+        hits: &mut [(u32, f32)],
+        query: &[f32],
+        mut fetch: impl FnMut(u32) -> &'a [f32],
+    ) {
+        for (id, score) in hits {
+            let raw = fetch(*id);
+            assert_eq!(raw.len(), self.dim);
+            *score = self.dist.distance(raw, query);
+        }
+    }
+
+    fn shortlist(
+        &self,
+        query: &[f32],
+        limit: usize,
+        nprobe: usize,
+        mut accept: impl FnMut(u32) -> bool,
+    ) -> Vec<(u32, f32)> {
         assert_eq!(query.len(), self.dim);
+        if limit == 0 || nprobe == 0 || self.is_empty() {
+            return Vec::new();
+        }
         let mut cells: Vec<(usize, f32)> = (0..self.nlist)
             .map(|c| {
                 let cent = &self.coarse[c * self.dim..(c + 1) * self.dim];
@@ -129,37 +226,27 @@ impl IvfPq {
         let mut scored: Vec<(u32, f32)> = Vec::new();
         for &(cell, _) in cells.iter().take(probe) {
             for (id, codes) in &self.lists[cell] {
-                scored.push((*id, self.pq.adc_distance(&table, codes)));
+                if accept(*id) {
+                    scored.push((*id, self.pq.adc_distance(&table, codes)));
+                }
             }
         }
-        scored.sort_by(|a, b| {
-            a.1.partial_cmp(&b.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-
-        if self.rerank_factor == 0 {
-            scored.truncate(k);
-            return scored;
+        // Use the same total order for partitioning and sorting. A tie at
+        // the shortlist boundary must select the same IDs after a reload.
+        if limit < scored.len() {
+            scored.select_nth_unstable_by(limit, hit_order);
+            scored.truncate(limit);
         }
-
-        let shortlist = (self.rerank_factor * k).min(scored.len());
-        let mut exact: Vec<(u32, f32)> = scored[..shortlist]
-            .iter()
-            .map(|&(id, _)| (id, self.dist.distance(self.raw_of(id), query)))
-            .collect();
-        exact.sort_by(|a, b| {
-            a.1.partial_cmp(&b.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
-        exact.truncate(k);
-        exact
+        scored
     }
 
     pub fn metric(&self) -> Metric {
         self.metric
     }
+}
+
+fn hit_order(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+    a.1.total_cmp(&b.1).then(a.0.cmp(&b.0))
 }
 
 fn lloyd_full(
@@ -216,14 +303,20 @@ fn lloyd_full(
 }
 
 const IVFPQ_MAGIC: &[u8; 8] = b"LDSTIVPQ";
+const CODES_MAGIC: &[u8; 8] = b"LDSTIVPC";
 const IVFPQ_FORMAT_VERSION: u32 = 1;
 
 impl IvfPq {
     /// Write the index to `path` (atomically: temp file, fsync, rename): the coarse centroids, the PQ
-    /// codebooks, every posting list, and the full-precision vectors used for re-ranking, so
+    /// codebooks, every posting list, and any retained vectors for re-ranking, so
     /// [`IvfPq::load`] restores an index that answers every query identically.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> crate::persist::Result<()> {
-        let mut e = crate::persist::Encoder::new(IVFPQ_MAGIC, IVFPQ_FORMAT_VERSION);
+        let magic = if self.stores_vectors() {
+            IVFPQ_MAGIC
+        } else {
+            CODES_MAGIC
+        };
+        let mut e = crate::persist::Encoder::new(magic, IVFPQ_FORMAT_VERSION);
         e.u64(self.dim as u64);
         e.u8(crate::persist::metric_tag(self.metric));
         e.u64(self.nlist as u64);
@@ -237,7 +330,9 @@ impl IvfPq {
             let codes: Vec<u8> = list.iter().flat_map(|(_, c)| c.iter().copied()).collect();
             e.bytes(&codes);
         }
-        e.f32s(&self.raw);
+        if let Some(raw) = &self.raw {
+            e.f32s(raw);
+        }
         e.write_atomic(path.as_ref())
     }
 
@@ -245,17 +340,22 @@ impl IvfPq {
     pub fn load(path: impl AsRef<std::path::Path>) -> crate::persist::Result<IvfPq> {
         use crate::persist::{Decoder, PersistError::Corrupt};
         let file = std::fs::read(path.as_ref())?;
-        let mut d = Decoder::open(&file, IVFPQ_MAGIC, IVFPQ_FORMAT_VERSION)?;
+        let compact = file.starts_with(CODES_MAGIC);
+        let magic = if compact { CODES_MAGIC } else { IVFPQ_MAGIC };
+        let mut d = Decoder::open(&file, magic, IVFPQ_FORMAT_VERSION)?;
         let dim = d.u64()? as usize;
         let metric = crate::persist::metric_from_tag(d.u8()?)?;
         let nlist = d.u64()? as usize;
         let rerank_factor = d.u64()? as usize;
         let n = d.u64()? as usize;
+        if compact && rerank_factor != 0 {
+            return Err(Corrupt("compact index cannot re-rank".into()));
+        }
         if dim == 0 || nlist == 0 {
             return Err(Corrupt(format!("dim={dim} nlist={nlist}")));
         }
         let coarse = d.f32s()?;
-        if coarse.len() != nlist * dim {
+        if Some(coarse.len()) != nlist.checked_mul(dim) {
             return Err(Corrupt(format!(
                 "{} centroid floats for nlist={nlist} dim={dim}",
                 coarse.len()
@@ -266,12 +366,15 @@ impl IvfPq {
             return Err(Corrupt(format!("PQ dim {} for index dim {dim}", pq.dim())));
         }
         let m = pq.m();
+        if n > file.len() / (4 + m) {
+            return Err(Corrupt("more postings than the file can hold".into()));
+        }
         let mut seen = vec![false; n];
         let mut lists = Vec::with_capacity(nlist);
         for cell in 0..nlist {
             let ids = d.u32s()?;
             let codes = d.bytes()?;
-            if codes.len() != ids.len() * m {
+            if Some(codes.len()) != ids.len().checked_mul(m) {
                 return Err(Corrupt(format!(
                     "cell {cell}: {} code bytes for {} postings of {m} bytes",
                     codes.len(),
@@ -294,13 +397,18 @@ impl IvfPq {
         if let Some(missing) = seen.iter().position(|s| !s) {
             return Err(Corrupt(format!("id {missing} is in no posting list")));
         }
-        let raw = d.f32s()?;
-        if raw.len() != n * dim {
-            return Err(Corrupt(format!(
-                "{} raw floats for {n} vectors of dim {dim}",
-                raw.len()
-            )));
-        }
+        let raw = if compact {
+            None
+        } else {
+            let vectors = d.f32s()?;
+            if Some(vectors.len()) != n.checked_mul(dim) {
+                return Err(Corrupt(format!(
+                    "{} raw floats for {n} vectors of dim {dim}",
+                    vectors.len()
+                )));
+            }
+            Some(vectors)
+        };
         d.finish()?;
         Ok(IvfPq {
             dim,
@@ -373,7 +481,8 @@ mod persist_tests {
     #[test]
     fn raw_vector_count_mismatch_is_rejected() {
         let mut idx = small();
-        idx.raw.truncate(idx.raw.len() - idx.dim);
+        let raw = idx.raw.as_mut().unwrap();
+        raw.truncate(raw.len() - idx.dim);
         assert_rejected(&idx, "raw");
     }
 }

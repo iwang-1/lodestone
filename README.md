@@ -4,13 +4,45 @@
 [![clippy: -D warnings](https://img.shields.io/badge/clippy-D_warnings-brightgreen.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-A from-scratch **vector search engine** in Rust for embedding retrieval and
-**RAG** workloads. It implements the two index families that back production
-**approximate nearest neighbor (ANN)** systems - an **HNSW** proximity graph and
-an **IVF-PQ** compressed inverted file - over **hand-written AVX-512 distance
-kernels**, and measures search quality honestly on a **recall@k-vs-QPS** curve
-against an exact brute-force oracle. No FAISS, no BLAS: the graph, product
-quantizer, k-means, and SIMD kernels are all in-tree.
+Lodestone is a Rust vector search engine with a navigable graph (HNSW), a
+compressed inverted index (IVF-PQ) and an exact search oracle. It trains its own
+codebooks, persists both indexes, and selects AVX-512, NEON or scalar distance
+kernels at runtime.
+
+## How much does re-ranking buy?
+
+A compact deployment can keep just the quantized index near the query and
+fetch original vectors for a shortlist. The [example](examples/compact.rs)
+builds both file formats on 50,000 synthetic 128-dimensional vectors, reloads
+them and checks 1,000 seeded queries against exact search.
+
+| Search mode | Index file | Original vectors needed per query | Recall@10 at 8 probes |
+|---|---:|---:|---:|
+| Raw vectors in index | 27,666,578 bytes | Up to 320 in the index | 0.9748 |
+| Codes only | 2,066,570 bytes | None | 0.2434 |
+| Codes with external re-ranking | 2,066,570 bytes | Up to 320 from the caller | 0.9748 |
+
+The compact file is **13.4× smaller**. With the caller supplying the original
+vectors, the returned IDs and scores matched the full index on every query at
+1, 4, 8, 16 and 32 probes. The example uses an in-memory corpus for that lookup.
+An external store still holds the originals and may add I/O latency. File sizes
+exclude that store and do not measure process memory.
+
+```sh
+cargo run --locked --release --example compact
+cargo test --locked --release --test compact
+```
+
+[Raw results](benchmarks/raw/compact_50k_arm64.txt) · [Implementation](src/index/ivfpq.rs) · [Quickstart](#quickstart)
+
+Call `into_codes_only()` after training to avoid retaining originals during
+ingestion, or consume a populated index to drop its raw copy. Use
+`search_with_vectors(query, 10, 8, 320, |id| corpus.get(id as usize))` to
+re-rank from a separate corpus. For metadata constraints,
+`search_filtered(query, 10, 8, |id| eligible.contains(&id))` filters postings
+before scoring. If few IDs qualify, increase the probe count to reach more cells.
+
+## Throughput on the original benchmark host
 
 On 50,000 128-dimensional vectors, one machine, no GPU. HNSW and IVF-PQ query
 throughput is measured on a single core, while the exact brute-force baseline the
@@ -22,7 +54,7 @@ the ratio therefore do not use the same number of cores:
   reaching **1.000 recall@10** at higher `ef`.
 - **IVF-PQ: 0.975 recall@10 with 16x-smaller vector codes** (product
   quantization + exact re-ranking of the ADC shortlist). The 16x is the PQ code
-  size against a raw `f32` vector; this implementation also retains the
+  size against a raw `f32` vector; the original benchmark retains the
   full-precision vectors in memory to do the re-ranking, so it is not a 16x
   reduction in the index's resident footprint.
 - **AVX-512 distance kernels** with runtime feature dispatch, differential-tested
@@ -101,11 +133,9 @@ that: 0.9964 at 20,946 QPS and 0.8996 at 47,335 QPS.
 Product quantization codes each 128-d vector into 32 bytes instead of 512
 (**16x smaller** - `compression_ratio()` reports `16.0x` in the raw output);
 the top-k is then re-scored with exact full-precision distances over an ADC
-shortlist of `32 * k` candidates (320 at `k=10`). This repository does not
-measure the pure-ADC ranking, so the recall that re-ranking recovers relative to
-un-re-ranked PQ is not quantified here - `set_rerank_factor(0)` in
-[`ivfpq.rs`](src/index/ivfpq.rs) exposes that comparison but no committed run
-uses it.
+shortlist of `32 * k` candidates (320 at `k=10`). The [compact experiment](#how-much-does-re-ranking-buy)
+holds the training set and probe count fixed to measure the effect of dropping
+that re-ranking step.
 
 `nprobe` bounds how many of the 256 inverted-list cells are scanned. Recall
 climbs to 0.9748 at `nprobe=8` and then flattens - `nprobe=16` and `32` buy no
@@ -166,7 +196,10 @@ different oracle core count.
 
 `Hnsw::save` / `Hnsw::load` store the vectors, graph, and construction
 parameters; `IvfPq::save` / `IvfPq::load` store the coarse centroids, PQ
-codebooks, posting lists, and the full-precision vectors used for re-ranking.
+codebooks, posting lists, and optional full-precision vectors. Existing
+`LDSTIVPQ` files keep their version 1 layout. Codes-only files use the
+`LDSTIVPC` magic and omit the final raw-vector array. Both formats retain
+the same CRC and posting checks.
 Same corpus and parameters as above, Apple M3 Max, 3 runs
 ([raw](benchmarks/raw/persistence_apple_m3max.txt)):
 
@@ -330,8 +363,8 @@ Use the first when changing index traversal or re-ranking. Use the second when c
 
 - Both indexes save and load whole files ([Persistence](#persistence)); there
   is no incremental on-disk update and no mmap, so `load` reads the full file into
-  memory. IVF-PQ keeps the full-precision vectors resident (and in its file) to
-  re-rank the ADC shortlist.
+  memory. By default IVF-PQ retains original vectors. A codes-only index needs
+  the caller to supply those vectors for exact re-ranking.
 - Incremental insert *is* supported ([`Hnsw::insert`](src/index/hnsw.rs),
   [`IvfPq::add`](src/index/ivfpq.rs) after `train`), but there is no delete,
   update, or compaction, and no concurrent writers - inserts take `&mut self`
