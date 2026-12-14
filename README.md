@@ -51,19 +51,12 @@ library.
 ```mermaid
 flowchart TD
     Q([query vector])
-    Q --> B
-    Q --> H1
-    Q --> I1
-    subgraph exact [BruteForce]
-        B[parallel scan of every vector]
-    end
-    subgraph hnsw [HNSW]
-        H1[greedy descent through upper layers] --> H2[beam search on layer 0, width ef]
-    end
-    subgraph ivfpq [IVF-PQ]
-        I1[pick the nprobe nearest cells] --> I2[score their PQ codes with a lookup table]
-        I2 --> I3[optional exact re-rank of a shortlist]
-    end
+    Q --> B["BruteForce: scan every vector"]
+    Q --> H1["HNSW: greedy descent<br>through upper layers"]
+    Q --> I1["IVF-PQ: pick the<br>nprobe nearest cells"]
+    H1 --> H2["beam search on<br>layer 0, width ef"]
+    I1 --> I2["score PQ codes with<br>a lookup table"]
+    I2 --> I3["optional exact re-rank<br>of a shortlist"]
     B --> T([exact top k])
     H2 --> A([approximate top k])
     I3 --> A
