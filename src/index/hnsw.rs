@@ -167,7 +167,7 @@ impl Hnsw {
         let mut curr = entry;
         let mut l = self.max_layer;
         while l > level {
-            curr = self.greedy_descend(curr, vector, l);
+            curr = self.greedy_descend(curr, vector, l, &mut |_, _| {});
             if l == 0 {
                 break;
             }
@@ -177,7 +177,8 @@ impl Hnsw {
         let start_layer = level.min(self.max_layer);
         let mut ep = vec![curr];
         for l in (0..=start_layer).rev() {
-            let mut found = self.search_layer(vector, &ep, self.params.ef_construction, l);
+            let mut found =
+                self.search_layer(vector, &ep, self.params.ef_construction, l, &mut |_, _| {});
             let max_conn = if l == 0 {
                 self.params.m0
             } else {
@@ -199,7 +200,13 @@ impl Hnsw {
         id
     }
 
-    fn greedy_descend(&self, entry: u32, query: &[f32], layer: usize) -> u32 {
+    fn greedy_descend(
+        &self,
+        entry: u32,
+        query: &[f32],
+        layer: usize,
+        visit: &mut impl FnMut(usize, u32),
+    ) -> u32 {
         let mut curr = entry;
         let mut curr_d = self.d(curr, query);
         loop {
@@ -210,6 +217,7 @@ impl Hnsw {
                     curr_d = dd;
                     curr = nb;
                     improved = true;
+                    visit(layer, nb);
                 }
             }
             if !improved {
@@ -224,6 +232,7 @@ impl Hnsw {
         entries: &[u32],
         ef: usize,
         layer: usize,
+        visit: &mut impl FnMut(usize, u32),
     ) -> Vec<Candidate> {
         let mut visited = vec![false; self.len()];
         let mut candidates: BinaryHeap<MinCand> = BinaryHeap::new();
@@ -252,6 +261,7 @@ impl Hnsw {
                     continue;
                 }
                 visited[nb as usize] = true;
+                visit(layer, nb);
                 let dd = self.d(nb, query);
                 let worst = results.peek().map(|x| x.dist).unwrap_or(f32::INFINITY);
                 if dd < worst || results.len() < ef {
@@ -328,6 +338,18 @@ impl Hnsw {
 
     /// Approximate k-nearest-neighbor search.
     pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<(u32, f32)> {
+        self.search_traced(query, k, ef, |_, _| {})
+    }
+
+    /// [`Hnsw::search`] that reports `(layer, id)` as it goes: the entry point, each greedy hop on the
+    /// upper layers, then each node whose distance the layer-0 beam evaluates.
+    pub fn search_traced(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        mut visit: impl FnMut(usize, u32),
+    ) -> Vec<(u32, f32)> {
         assert_eq!(query.len(), self.dim, "dimension mismatch");
         let entry = match self.entry_point {
             None => return Vec::new(),
@@ -335,12 +357,13 @@ impl Hnsw {
         };
         let mut curr = entry;
         let mut l = self.max_layer;
+        visit(l, curr);
         while l > 0 {
-            curr = self.greedy_descend(curr, query, l);
+            curr = self.greedy_descend(curr, query, l, &mut visit);
             l -= 1;
         }
         let ef = ef.max(k);
-        let mut found = self.search_layer(query, &[curr], ef, 0);
+        let mut found = self.search_layer(query, &[curr], ef, 0, &mut visit);
         found.truncate(k);
         found.into_iter().map(|c| (c.id, c.dist)).collect()
     }

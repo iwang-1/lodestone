@@ -4,309 +4,90 @@
 [![clippy: -D warnings](https://img.shields.io/badge/clippy-D_warnings-brightgreen.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Lodestone is a Rust vector search engine with a navigable graph (HNSW), a
-compressed inverted index (IVF-PQ) and an exact search oracle. It trains its own
-codebooks, persists both indexes, and selects AVX-512, NEON or scalar distance
-kernels at runtime.
+Lodestone is a Rust vector search engine written from scratch: a graph index
+(HNSW), a compressed index (IVF-PQ) and an exact search that both are measured
+against. It trains its own codebooks, saves both indexes to disk and picks
+AVX-512, NEON or scalar distance kernels at runtime.
 
-## How much does re-ranking buy?
+## Watch a search
 
-A compact deployment can keep just the quantized index near the query and
-fetch original vectors for a shortlist. The [example](examples/compact.rs)
-builds both file formats on 50,000 synthetic 128-dimensional vectors, reloads
-them and checks 1,000 seeded queries against exact search.
+![Animation of one HNSW search: it hops from the entry point toward the query, evaluates 73 of 2,000 points and returns the same 10 neighbors as exact search](docs/search-trace.svg)
 
-| Search mode | Index file | Original vectors needed per query | Recall@10 at 8 probes |
-|---|---:|---:|---:|
-| Raw vectors in index | 27,666,578 bytes | Up to 320 in the index | 0.9748 |
-| Codes only | 2,066,570 bytes | None | 0.2434 |
-| Codes with external re-ranking | 2,066,570 bytes | Up to 320 from the caller | 0.9748 |
-
-The compact file is **13.4× smaller**. With the caller supplying the original
-vectors, the returned IDs and scores matched the full index on every query at
-1, 4, 8, 16 and 32 probes. The example uses an in-memory corpus for that lookup.
-An external store still holds the originals and may add I/O latency. File sizes
-exclude that store and do not measure process memory.
+This is one real query against the library's HNSW index, on 2-d points so it can
+be drawn. It computes 73 of 2,000 distances and finds the same 10 neighbors as a
+full scan. Regenerate it with:
 
 ```sh
-cargo run --locked --release --example compact
-cargo test --locked --release --test compact
+cargo run --release --example search_trace > docs/search-trace.svg
 ```
 
-[Raw results](benchmarks/raw/compact_50k_arm64.txt) · [Implementation](src/index/ivfpq.rs) · [Quickstart](#quickstart)
+## Results at a glance
 
-Call `into_codes_only()` after training to avoid retaining originals during
-ingestion, or consume a populated index to drop its raw copy. Use
-`search_with_vectors(query, 10, 8, 320, |id| corpus.get(id as usize))` to
-re-rank from a separate corpus. For metadata constraints,
-`search_filtered(query, 10, 8, |id| eligible.contains(&id))` filters postings
-before scoring. If few IDs qualify, increase the probe count to reach more cells.
+50,000 synthetic 128-d vectors, 1,000 queries, top 10. Recall is the share of
+the true nearest neighbors that a search returns.
 
-## Throughput on the original benchmark host
+- **Graph search:** HNSW finds 97.6% of the true neighbors at about 31,800
+  queries per second on one Xeon core. The exact scan, using all 48 vCPU, does
+  about 970. [Table](#throughput-and-recall)
+- **Compression:** IVF-PQ stores each vector in 32 bytes instead of 512. With
+  exact re-ranking it reaches 0.975 recall; without it, 0.243.
+  [Details](#how-much-does-re-ranking-buy)
+- **Small files:** dropping the original vectors shrinks the index file 13.4x.
+  If the caller supplies them at query time, results are identical to the full
+  index.
+- **NEON kernels:** 6.0x to 11.7x faster per distance call than scalar code on
+  an M3 Max, and HNSW builds in 8.9 s instead of 30.3 s.
+  [Details](#apple-silicon-neon)
+- **Persistence:** an HNSW index reloads in about 90 ms instead of being rebuilt
+  in 9.4 s. [Details](#persistence)
 
-On 50,000 128-dimensional vectors, one machine, no GPU. HNSW and IVF-PQ query
-throughput is measured on a single core, while the exact brute-force baseline the
-speedups are taken against runs in parallel across all 48 vCPU. The two sides of
-the ratio therefore do not use the same number of cores:
+Recall and file sizes reproduce exactly, and CI checks them on every push with
+[`scripts/check_results.sh`](scripts/check_results.sh). Speeds are wall-clock
+timings from one machine each. They are not a comparison with any production
+library.
 
-- **HNSW: 0.976 recall@10 at ~31,800 QPS** - about **33x** the exact
-  brute-force search at that recall, and **9–33x** across the 90%+ recall band,
-  reaching **1.000 recall@10** at higher `ef`.
-- **IVF-PQ: 0.975 recall@10 with 16x-smaller vector codes** (product
-  quantization + exact re-ranking of the ADC shortlist). The 16x is the PQ code
-  size against a raw `f32` vector; the original benchmark retains the
-  full-precision vectors in memory to do the re-ranking, so it is not a 16x
-  reduction in the index's resident footprint.
-- **AVX-512 distance kernels** with runtime feature dispatch, differential-tested
-  against a scalar reference - to a combined absolute+relative tolerance, not
-  bit-for-bit - across a swept set of dimensions straddling the 16-lane boundary.
-- **NEON distance kernels** for `aarch64` (Apple Silicon, AWS Graviton): on an
-  Apple M3 Max they are **6.0–11.7x faster per distance call** than the scalar
-  path across 128–1536 dimensions, cut HNSW construction from 30.3s to 8.9s, and
-  raise single-core HNSW QPS 1.4–2.0x at identical recall
-  ([Apple Silicon results](#apple-silicon-neon)).
-- **Index persistence:** both index types save to a versioned, CRC-32-checked
-  file. On 50,000 × 128-d vectors (M3 Max), HNSW reloads in **~90 ms versus
-  9.4 s to rebuild** and IVF-PQ in **~72 ms versus ~3.9 s**; reloaded indexes
-  answer bit-identically, and a reloaded HNSW index keeps growing exactly as the
-  original would ([Persistence](#persistence)).
+## Architecture
 
-Every number here is read off the committed raw output in
-[`benchmarks/raw/`](benchmarks/raw/), regenerated by the bench command in
-[Quickstart](#quickstart). The recall figures are deterministic for the fixed
-corpus and index seeds; the QPS figures are wall-clock timings and move between
-runs on the same host. Numbers are single-host and CPU-specific; they are honest
-measurements of this implementation on the disclosed hardware, not a claim
-against a tuned production library.
-
-## Why this exists
-
-Retrieval infrastructure is the substrate under semantic search and RAG, and the
-interesting engineering is the recall/latency/memory trade-off: an exact scan is
-trivially 100% recall but scales linearly, so real systems approximate - and the
-only honest way to talk about an ANN index is a **recall-vs-throughput curve
-measured against exact ground truth**. This repository is built around that
-measurement. The exact [`BruteForce`](src/index/brute.rs) index is the oracle;
-`recall@k` for HNSW and IVF-PQ is defined as set overlap with its output, so the
-quality numbers cannot be inflated.
-
-## Results
-
-Host: Intel Xeon Platinum 8488C (48 vCPU, AVX-512), `rustc` 1.95.0, built with
-`-C target-cpu=native`, `avx512` backend selected at runtime. Corpus: 50,000 ×
-128-d seeded clustered vectors (64 Gaussian clusters, σ=1), 1,000 held-out
-queries, k=10, L2. Index parameters: HNSW `m=16`, `m0=32`, `ef_construction=200`;
-IVF-PQ `nlist=256`, `m=32` subspaces of 256 centroids, exact re-ranking of a
-`32 * k` shortlist, codebooks trained on 20,000 of the vectors. Query throughput
-is single-threaded; the brute-force oracle is parallel over all 48 vCPU. HNSW
-graph construction took 10.0s for the 50,000 vectors and is excluded from the QPS
-figures. Full raw output:
-[`benchmarks/raw/bench_50k_128d.txt`](benchmarks/raw/bench_50k_128d.txt).
-
-![recall@10 vs single-core QPS for HNSW and IVF-PQ: HNSW holds 0.976 recall at ~31.8k QPS and reaches 1.0 at higher ef; IVF-PQ gives up recall for 16x-smaller codes.](docs/benchmark.png)
-
-### HNSW (graph index, `m=16`) - recall@10 vs QPS
-
-| `ef` | recall@10 | QPS (1 core) |
-|---:|---:|---:|
-| 16  | 0.8996 | 47,335 |
-| 32  | 0.9759 | 31,845 |
-| 64  | 0.9964 | 20,946 |
-| 128 | 1.0000 | 13,514 |
-| 256 | 1.0000 |  8,898 |
-
-The exact brute-force oracle sustains ~970 QPS scanning the full corpus in
-parallel across the host's 48 vCPU. HNSW on **one** core matches that exact
-recall (1.0000) at 8,898–13,514 QPS, and trades recall for throughput above
-that: 0.9964 at 20,946 QPS and 0.8996 at 47,335 QPS.
-
-### IVF-PQ (compressed index, `nlist=256`, `m=32`) - recall@10 vs QPS
-
-| `nprobe` | recall@10 | QPS (1 core) |
-|---:|---:|---:|
-| 1  | 0.4850 |  9,797 |
-| 4  | 0.9409 |  6,128 |
-| 8  | 0.9748 |  4,110 |
-| 16 | 0.9747 |  2,305 |
-| 32 | 0.9747 |  1,229 |
-
-Product quantization codes each 128-d vector into 32 bytes instead of 512
-(**16x smaller** - `compression_ratio()` reports `16.0x` in the raw output);
-the top-k is then re-scored with exact full-precision distances over an ADC
-shortlist of `32 * k` candidates (320 at `k=10`). The [compact experiment](#how-much-does-re-ranking-buy)
-holds the training set and probe count fixed to measure the effect of dropping
-that re-ranking step.
-
-`nprobe` bounds how many of the 256 inverted-list cells are scanned. Recall
-climbs to 0.9748 at `nprobe=8` and then flattens - `nprobe=16` and `32` buy no
-additional recall (0.9747, a hair lower) while dropping throughput by 1.8x and
-3.3x, so on this corpus `nprobe=8` is the knee. At `nprobe=1` only 1 of 256 cells
-is visited, so most true neighbors are never candidates and recall falls to
-0.4850.
-
-### Apple Silicon (NEON)
-
-Host: Apple M3 Max (14 cores), macOS 27, `rustc` 1.94.1, built with
-`-C target-cpu=native`. Same corpus, queries, seeds, and index parameters as
-above. The scalar rows force the portable kernels with
-`LODESTONE_FORCE_SCALAR=1` on the same host, so the only difference between the
-two columns is the distance backend. Raw output:
-[`kernels_apple_m3max.txt`](benchmarks/raw/kernels_apple_m3max.txt),
-[`bench_50k_128d_apple_m3max_neon.txt`](benchmarks/raw/bench_50k_128d_apple_m3max_neon.txt),
-[`bench_50k_128d_apple_m3max_scalar.txt`](benchmarks/raw/bench_50k_128d_apple_m3max_scalar.txt).
-
-**Kernel cost** (`lodestone-kernels`: one query against a 64-vector pool that
-stays in cache, best of 5 runs of 200 ms; it measures the arithmetic, not
-memory bandwidth):
-
-| metric | dim | scalar (ns/call) | NEON (ns/call) | speedup |
-|---|---:|---:|---:|---:|
-| L2 | 128  | 50.2   | 7.3  | 6.9x  |
-| L2 | 384  | 202.6  | 21.4 | 9.5x  |
-| L2 | 768  | 502.3  | 47.9 | 10.5x |
-| L2 | 1536 | 1081.9 | 92.4 | 11.7x |
-| IP | 128  | 43.2   | 7.2  | 6.0x  |
-| IP | 384  | 183.4  | 19.6 | 9.4x  |
-| IP | 768  | 486.6  | 49.9 | 9.8x  |
-| IP | 1536 | 1057.9 | 91.3 | 11.6x |
-
-The scalar loop is one serial chain of dependent adds (the compiler may not
-reorder float additions), so it runs at the latency of one add per element. The
-NEON kernel keeps four independent 4-lane accumulators, 16 floats per iteration,
-so the gap widens with dimension.
-
-**End to end** (50,000 × 128-d, single-core queries):
-
-| | scalar | NEON | change |
-|---|---:|---:|---:|
-| HNSW build (50,000 inserts) | 30.3s | 8.9s | 3.4x faster |
-| HNSW `ef=32`: recall@10 / QPS | 0.9759 / 12,974 | 0.9759 / 25,078 | 1.93x QPS |
-| HNSW `ef=128`: recall@10 / QPS | 1.0000 / 7,103 | 1.0000 / 11,235 | 1.58x QPS |
-| IVF-PQ `nprobe=8`: recall@10 / QPS | 0.9748 / 5,555 | 0.9748 / 6,934 | 1.25x QPS |
-
-Recall is identical across backends at every `ef` and `nprobe` in the raw
-output, as it should be: the kernels change how fast distances are computed,
-not which neighbors are found. End-to-end gains are smaller than the kernel
-gains because search also spends time on graph traversal, heap operations, and
-(for IVF-PQ) table lookups that the kernels do not touch. These M3 Max QPS
-figures are not comparable to the Xeon table above: different CPU, and a
-different oracle core count.
-
-### Persistence
-
-`Hnsw::save` / `Hnsw::load` store the vectors, graph, and construction
-parameters; `IvfPq::save` / `IvfPq::load` store the coarse centroids, PQ
-codebooks, posting lists, and optional full-precision vectors. Existing
-`LDSTIVPQ` files keep their version 1 layout. Codes-only files use the
-`LDSTIVPC` magic and omit the final raw-vector array. Both formats retain
-the same CRC and posting checks.
-Same corpus and parameters as above, Apple M3 Max, 3 runs
-([raw](benchmarks/raw/persistence_apple_m3max.txt)):
-
-| | build from scratch | `save` | `load` | file |
-|---|---:|---:|---:|---:|
-| HNSW (50,000 inserts) | 9.4 s | 108–112 ms | 89–93 ms | 32.4 MiB |
-| IVF-PQ (train on 20,000 + 50,000 adds) | 3.9–4.0 s | 91–100 ms | 71–75 ms | 26.4 MiB |
-
-`save` includes the fsync and atomic rename. After each `load`, the benchmark
-checks that all 1,000 queries return identical results from the original and
-the reloaded index. (HNSW build time varies between sessions on this host: 8.0–
-8.9 s in an earlier run of the same command.)
-
-**File format** ([`src/persist.rs`](src/persist.rs)): an 8-byte magic, a format
-version, a little-endian body, and a CRC-32 over everything before it. `save`
-writes a temporary sibling, fsyncs it, and renames it into place, so a crash
-mid-save leaves the previous file intact. `load` checks the magic, version, and
-checksum, then every structural invariant - vector count, one link slot per
-node per layer, neighbor ids in range, levels consistent with the layer count,
-entry point on the top layer - so a damaged file returns an error instead of a
-panic or wrong neighbors. Construction draws exactly one random level per
-insert, so `load` replays that many draws to restore the generator: inserting
-after a reload builds the same graph, byte for byte, as never saving at all.
-
-Tests ([`tests/persistence.rs`](tests/persistence.rs), and unit tests in
-[`hnsw.rs`](src/index/hnsw.rs)): bit-exact search results after a round trip for
-both metrics; 500 inserts after a reload producing a byte-identical file to the
-never-saved index (removing the generator replay makes this fail); a bit flip at
-~100 positions, truncation, and a foreign file all rejected; and five
-checksum-valid but structurally invalid files rejected as corrupt. For IVF-PQ:
-a bit-exact round trip for both metrics at several `nprobe` values, bit flips
-and truncation rejected, an HNSW file rejected as the wrong type, and duplicate
-or missing postings, wrong code lengths, and a short re-rank store all rejected
-as corrupt. IVF-PQ `load` checks that every vector id appears in exactly one
-posting list, since search and re-ranking index the full-precision store by id.
-
-## How it works
-
-```
-                                  query
-                                    │
-              ┌─────────────────────┼──────────────────────┐
-              ▼                     ▼                       ▼
-        BruteForce              HNSW graph              IVF-PQ
-        (exact oracle)     ┌──────────────────┐   ┌──────────────────────┐
-              │            │ upper layers:     │   │ coarse quantizer:     │
-    parallel full scan     │  greedy descent   │   │  nprobe nearest cells │
-      → exact top-k        │ layer 0:          │   │ posting lists:        │
-        (ground truth      │  ef-beam search   │   │  PQ codes (m bytes)   │
-         for recall@k)     │ heuristic         │   │  → ADC shortlist      │
-                           │  neighbor select  │   │  → exact re-rank      │
-                           └──────────────────┘   └──────────────────────┘
-                                    │                       │
-                                    └──────────┬────────────┘
-                                               ▼
-                         AVX-512 / NEON L2 / inner-product kernels
-                              (runtime dispatch, scalar oracle fallback)
+```mermaid
+flowchart TD
+    Q([query vector])
+    Q --> B
+    Q --> H1
+    Q --> I1
+    subgraph exact [BruteForce]
+        B[parallel scan of every vector]
+    end
+    subgraph hnsw [HNSW]
+        H1[greedy descent through upper layers] --> H2[beam search on layer 0, width ef]
+    end
+    subgraph ivfpq [IVF-PQ]
+        I1[pick the nprobe nearest cells] --> I2[score their PQ codes with a lookup table]
+        I2 --> I3[optional exact re-rank of a shortlist]
+    end
+    B --> T([exact top k])
+    H2 --> A([approximate top k])
+    I3 --> A
+    T -. recall@k .- A
 ```
 
-- **[`distance`](src/distance/)** - L2 and inner-product kernels. On `x86_64`
-  the AVX-512 path processes 16 `f32` lanes per fused-multiply-add with a masked
-  tail load for any dimension, selected once via `is_x86_feature_detected!`. On
-  `aarch64` the NEON path runs four independent 4-lane fused-multiply-add
-  accumulators, then a 4-lane loop and a scalar loop for the tail. The scalar
-  path is the differential-test oracle; setting `LODESTONE_FORCE_SCALAR=1`
-  selects it at runtime for benchmarking.
-- **[`index::Hnsw`](src/index/hnsw.rs)** - Malkov & Yashunin (2018): multi-layer
-  proximity graph, exponentially-decaying level assignment, greedy descent
-  through upper layers, `ef`-width beam search on layer 0, and the paper's
-  neighbor-selection heuristic (Algorithm 4) - which prunes links to candidates
-  already covered by a kept neighbor, the paper's mechanism for keeping the graph
-  navigable on clustered data. Plain nearest-M is not implemented here, so this
-  repository does not measure the difference between the two.
-- **[`index::IvfPq`](src/index/ivfpq.rs)** + **[`quant::ProductQuantizer`](src/quant/pq.rs)**
-  - Jégou et al. (2011): coarse k-means quantizer feeding inverted lists of PQ
-  codes, Asymmetric Distance Computation (ADC) via a per-query lookup table, and
-  optional exact re-ranking of the shortlist.
+- **[`distance`](src/distance/)**: L2 and inner product, shared by all three
+  searches. The backend is detected
+  once at runtime. `LODESTONE_FORCE_SCALAR=1` forces the scalar path.
+- **[`index::Hnsw`](src/index/hnsw.rs)**: Malkov and Yashunin (2018), including
+  the neighbor-selection heuristic (Algorithm 4) that keeps the graph navigable
+  on clustered data. `search_traced` reports every node a query touches.
+- **[`index::IvfPq`](src/index/ivfpq.rs)** and
+  **[`quant::ProductQuantizer`](src/quant/pq.rs)**: Jégou et al. (2011). A
+  k-means coarse quantizer feeds inverted lists of product-quantized codes.
 
 ## Quickstart
 
-Requirements: Rust 1.89 or newer (the committed runs used `rustc` 1.95.0 on the
-Xeon and 1.94.1 on the M3 Max). The SIMD backend is auto-detected at runtime:
-AVX-512 on `x86_64`, NEON on `aarch64`. On an `x86_64` host without AVX-512 the
-scalar kernels are used and every test still passes - but the differential test
-then compares the scalar path against itself, so it only proves anything about
-a SIMD backend on a host that has one. `backend_name()` prints which path was
-selected.
+Requires Rust 1.89 or newer.
 
 ```sh
 git clone https://github.com/iwang-1/lodestone.git
 cd lodestone
-
-# Unit + differential (SIMD vs scalar) + recall tests.
 cargo test --release
-
-# Per-call kernel cost, scalar vs this host's SIMD backend.
-RUSTFLAGS="-C target-cpu=native" cargo run --release --bin lodestone-kernels
-
-# Regenerate the results tables (HNSW graph construction alone was 10.0s in the
-# committed run). Recall values reproduce exactly for these seeds; QPS is
-# wall-clock and will differ on your host.
-RUSTFLAGS="-C target-cpu=native" cargo run --release --bin lodestone-bench -- \
-    --n 50000 --dim 128 --queries 1000 --k 10
-
-# The same benchmark with the SIMD backend disabled, for a same-host comparison.
-LODESTONE_FORCE_SCALAR=1 RUSTFLAGS="-C target-cpu=native" \
-    cargo run --release --bin lodestone-bench
 ```
 
 Library use:
@@ -315,78 +96,177 @@ Library use:
 use lodestone::index::{Hnsw, HnswParams};
 use lodestone::Metric;
 
-let mut index = Hnsw::new(128, Metric::L2, HnswParams::new(16));
-for v in &vectors {
-    index.insert(v);           // v: &[f32] of length 128
+let mut index = Hnsw::new(4, Metric::L2, HnswParams::new(16));
+for i in 0..100 {
+    index.insert(&[i as f32, 0.0, 0.0, 0.0]);
 }
-// top-10 approximate neighbors; ef trades recall for latency.
-let hits: Vec<(u32, f32)> = index.search(&query, 10, 64);
+// ids and squared distances of the 3 nearest; a larger ef trades speed for recall
+let hits = index.search(&[41.9, 0.0, 0.0, 0.0], 3, 64);
+assert_eq!(hits[0].0, 42);
 ```
+
+Run the benchmarks:
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin lodestone-bench
+```
+
+```sh
+LODESTONE_FORCE_SCALAR=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin lodestone-bench
+```
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin lodestone-kernels
+```
+
+## Throughput and recall
+
+Intel Xeon Platinum 8488C (48 vCPU, AVX-512), `rustc` 1.95.0. Queries run on one
+core; the exact scan runs in parallel on all 48 vCPU at about 970 queries per
+second. [Raw output](benchmarks/raw/bench_50k_128d.txt).
+
+![recall@10 against single-core queries per second for HNSW and IVF-PQ](docs/benchmark.svg)
+
+The chart is drawn from that raw file by [`scripts/plot.py`](scripts/plot.py).
+
+| HNSW `ef` | recall@10 | queries/s |
+|---:|---:|---:|
+| 16  | 0.8996 | 47,335 |
+| 32  | 0.9759 | 31,845 |
+| 64  | 0.9964 | 20,946 |
+| 128 | 1.0000 | 13,514 |
+| 256 | 1.0000 |  8,898 |
+
+| IVF-PQ `nprobe` | recall@10 | queries/s |
+|---:|---:|---:|
+| 1  | 0.4850 | 9,797 |
+| 4  | 0.9409 | 6,128 |
+| 8  | 0.9748 | 4,110 |
+| 16 | 0.9747 | 2,305 |
+| 32 | 0.9747 | 1,229 |
+
+- At 90% recall or better, HNSW on one core is 9x to 33x faster than the exact
+  scan on all cores.
+- `nprobe=8` is the knee for IVF-PQ. Scanning more cells costs speed and adds no
+  recall.
+- Parameters: 64 Gaussian clusters; HNSW `m=16`, `ef_construction=200`; IVF-PQ
+  `nlist=256`, `m=32`, 20,000 training vectors, shortlist of 320.
+
+## How much does re-ranking buy?
+
+A compact deployment keeps only the quantized index and fetches original vectors
+for a shortlist. The [example](examples/compact.rs) builds both file formats,
+reloads them and checks each against exact search.
+
+| Search mode | Index file (bytes) | Originals needed per query | Recall@10, 8 probes |
+|---|---:|---|---:|
+| Raw vectors in index | 27,666,578 | up to 320, from the index | 0.9748 |
+| Codes only | 2,066,570 | none | 0.2434 |
+| Codes, external re-ranking | 2,066,570 | up to 320, from the caller | 0.9748 |
+
+```sh
+cargo run --release --example compact
+```
+
+- With external re-ranking, IDs and scores match the full index on every query
+  at 1, 4, 8, 16 and 32 probes.
+- The originals still have to live somewhere. The example keeps them in memory;
+  a real external store adds I/O latency. File size is not process memory.
+
+[Raw results](benchmarks/raw/compact_50k_arm64.txt)
+
+The API:
+
+- `into_codes_only()` drops the original vectors.
+- `search_with_vectors(query, 10, 8, 320, |id| corpus.get(id as usize))`
+  re-ranks from your own store.
+- `search_filtered(query, 10, 8, |id| eligible.contains(&id))` filters before
+  scoring. If few IDs qualify, raise the probe count.
+
+## Apple Silicon (NEON)
+
+Apple M3 Max, `rustc` 1.94.1. Same corpus and seeds as above. The scalar column
+is the same binary with `LODESTONE_FORCE_SCALAR=1`.
+
+| metric | dim | scalar (ns) | NEON (ns) | speedup |
+|---|---:|---:|---:|---:|
+| L2 | 128  | 50.8   | 7.5  | 6.8x  |
+| L2 | 384  | 203.3  | 21.5 | 9.4x  |
+| L2 | 768  | 495.1  | 47.6 | 10.4x |
+| L2 | 1536 | 1083.4 | 94.5 | 11.5x |
+| IP | 128  | 43.5   | 7.3  | 6.0x  |
+| IP | 384  | 185.0  | 20.2 | 9.2x  |
+| IP | 768  | 476.8  | 50.0 | 9.5x  |
+| IP | 1536 | 1056.3 | 90.2 | 11.7x |
+
+| End to end | scalar | NEON | change |
+|---|---:|---:|---:|
+| HNSW build | 30.3 s | 8.9 s | 3.4x faster |
+| HNSW `ef=32`, queries/s | 12,974 | 25,078 | 1.93x |
+| HNSW `ef=128`, queries/s | 7,103 | 11,235 | 1.58x |
+| IVF-PQ `nprobe=8`, queries/s | 5,555 | 6,934 | 1.25x |
+
+- Recall is identical on both backends at every setting.
+- NEON uses four accumulators, so its lead grows with dimension. End-to-end
+  gains are smaller because search also walks the graph and keeps heaps.
+- These timings predate the compact-storage change to IVF-PQ.
+
+Raw output:
+[kernels](benchmarks/raw/kernels_apple_m3max.txt),
+[NEON](benchmarks/raw/bench_50k_128d_apple_m3max_neon.txt),
+[scalar](benchmarks/raw/bench_50k_128d_apple_m3max_scalar.txt).
+
+## Persistence
+
+`save` and `load` on both index types. M3 Max, 3 runs
+([raw](benchmarks/raw/persistence_apple_m3max.txt)):
+
+| | build | `save` | `load` | file |
+|---|---:|---:|---:|---:|
+| HNSW | 9.4 s | 108 to 112 ms | 89 to 93 ms | 32.4 MiB |
+| IVF-PQ | 3.9 to 4.0 s | 91 to 100 ms | 71 to 75 ms | 26.4 MiB |
+
+The [file format](src/persist.rs) is a magic number, a version, a little-endian
+body and a CRC-32.
+
+- **Crash safe:** `save` writes a temporary file, fsyncs and renames it, so an
+  interrupted save leaves the old index intact.
+- **Damaged files fail loudly:** `load` checks the checksum and then the
+  structure (link ranges, layer counts, one posting per id).
+- **Growth continues exactly:** inserting after a reload produces the same bytes
+  as never having saved.
 
 ## Correctness evidence
 
-To run the two regression targets independently:
-
 ```sh
-cargo test --locked --release --test recall
-cargo test --locked --release --test differential
+cargo test --release
 ```
 
-Use the first when changing index traversal or re-ranking. Use the second when changing distance kernels, on an AVX-512 or `aarch64` host to exercise that hardware path.
+| What is checked | Where |
+|---|---|
+| SIMD kernels match scalar on 200 random pairs at each of 17 dimensions, within `atol=1e-3`, `rtol=1e-4` | [differential.rs](tests/differential.rs) |
+| HNSW and IVF-PQ stay above loose recall floors against exact search | [recall.rs](tests/recall.rs) |
+| Round trips are bit-exact; truncated, bit-flipped and structurally invalid files are rejected | [persistence.rs](tests/persistence.rs) |
+| Codes-only, external re-ranking and filtered search agree with a full-probe oracle | [compact.rs](tests/compact.rs) |
+| Published recall, file sizes and both figures still reproduce | [check_results.sh](scripts/check_results.sh) |
 
-- **Differential SIMD test** ([`tests/differential.rs`](tests/differential.rs)):
-  for both metrics, the host's SIMD kernels (AVX-512 or NEON) agree with the
-  scalar reference over 200 random vector pairs at each of 17 dimensions chosen
-  to straddle the 4- and 16-lane boundaries and exercise every tail path (1, 2,
-  3, 4, 5, 7, 15, 16, 17, 19, 31, 33, 64, 96, 127, 128, 768) - a swept set, not
-  every dimension. On `aarch64` a separate test asserts that the NEON backend
-  was actually selected, so the comparison cannot silently degrade to scalar
-  against scalar. Agreement is under a
-  combined tolerance (`atol=1e-3`, `rtol=1e-4`), not exact equality: scalar
-  accumulates sequentially while the SIMD path does a tree reduction, so the two
-  differ in the last bits by floating-point non-associativity.
-- **Recall regression test** ([`tests/recall.rs`](tests/recall.rs)): on a 5,000 ×
-  64-d seeded corpus, HNSW at `ef=200` is asserted to recover >90% of the exact
-  top-10, and IVF-PQ with re-ranking scanning all cells >55%. These are loose
-  regression floors against the brute-force oracle, not the headline numbers
-  above; the >55% floor in particular is far below the 0.9748 the benchmark
-  measures.
-- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs
-  `cargo fmt --check`, `cargo clippy --all-targets -D warnings`,
-  `cargo test --release`, and a smoke run of `lodestone-kernels` on
-  `ubuntu-latest` and `macos-latest`. The macOS runner is Apple Silicon, so CI
-  exercises the NEON kernels on every push. GitHub's `x86_64` runners are not
-  guaranteed to expose AVX-512, so CI generally exercises the scalar path there;
-  the AVX-512 kernels are covered by running the same tests on an AVX-512 host.
+[CI](.github/workflows/ci.yml) runs formatting, clippy with warnings denied, the
+tests and the reproduction check on Linux x86_64 and Apple Silicon. GitHub's
+x86_64 runners may lack AVX-512, in which case CI covers only the scalar path
+there; run the tests on an AVX-512 host to exercise those kernels.
 
 ## Design boundaries
 
-- Both indexes save and load whole files ([Persistence](#persistence)); there
-  is no incremental on-disk update and no mmap, so `load` reads the full file into
-  memory. By default IVF-PQ retains original vectors. A codes-only index needs
-  the caller to supply those vectors for exact re-ranking.
-- Incremental insert *is* supported ([`Hnsw::insert`](src/index/hnsw.rs),
-  [`IvfPq::add`](src/index/ivfpq.rs) after `train`), but there is no delete,
-  update, or compaction, and no concurrent writers - inserts take `&mut self`
-  with no interior locking, so writes are exclusive by construction. `IvfPq::add`
-  further requires densely increasing ids because the re-rank store is indexed
-  by id.
-- Benchmarks use a seeded synthetic clustered corpus (a Gaussian mixture, which
-  mirrors real embedding cluster structure) so runs are reproducible without an
-  external download. Query throughput is single-host and single-core (the exact
-  oracle is the one parallel component) and must not be compared to a
-  distributed vector database.
-- k-means uses random-sample seeding rather than k-means++, and a fixed
-  iteration budget (15 for the PQ codebooks, 10 for the coarse quantizer, each
-  with early exit on a stable assignment); codebook quality - and thus IVF-PQ
-  recall - is bounded by that choice.
-- The `ef=128` and `ef=256` rows report recall@10 of exactly 1.0000 against the
-  oracle on this corpus. That is a measurement on 1,000 queries over 50,000
-  seeded clustered vectors, not a guarantee: HNSW is approximate and gives no
-  exactness bound.
-- The figure in [Results](#results) is a committed PNG rendered from the raw
-  benchmark output; the plotting script is not in the repository, so the raw text
-  file is the authoritative artifact.
+- Indexes load fully into memory. No mmap, no incremental on-disk update.
+- Inserts are supported; delete, update and compaction are not. Writes need
+  `&mut self`, so there are no concurrent writers. `IvfPq::add` needs dense,
+  increasing ids.
+- The data is a seeded Gaussian mixture, so runs need no download. Real
+  embeddings may behave differently.
+- k-means uses random seeding and a fixed iteration budget, which limits IVF-PQ
+  recall.
+- HNSW is approximate. A recall of 1.0000 on these queries is a measurement, not
+  a guarantee.
 
 ## Repository map
 
@@ -399,10 +279,12 @@ Use the first when changing index traversal or re-ranking. Use the second when c
 | `src/quant/pq.rs` | Product quantizer, k-means, ADC |
 | `src/eval.rs` | recall@k against the oracle |
 | `src/dataset.rs` | Seeded reproducible clustered corpora |
+| `examples/` | Search animation and compact-index experiment |
+| `scripts/` | Chart drawing and result reproduction |
 | `src/bin/bench.rs` | Recall-vs-QPS benchmark harness |
 | `src/bin/kernels.rs` | Per-call kernel cost, scalar vs SIMD |
 | `src/persist.rs` | Index file format: magic, version, CRC-32, atomic write |
-| `tests/` | Differential SIMD, recall regression, and persistence tests |
+| `tests/` | SIMD, recall, persistence and compact-index tests |
 | `benchmarks/raw/` | Committed raw benchmark output |
 
 License: [MIT](LICENSE)

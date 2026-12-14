@@ -27,6 +27,9 @@ jobs:
       - name: Kernel microbenchmark (smoke run)
         run: cargo run --release --bin lodestone-kernels
 
+      - name: Published results reproduce
+        run: ./scripts/check_results.sh
+
       # Retracted-claim guard. The readme once said "a 30-48x speedup over the exact scan at 90%+ recall".
       - name: Retracted claims must not return
         run: |

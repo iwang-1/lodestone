@@ -8,3 +8,8 @@ pub mod persist;
 pub mod quant;
 
 pub use distance::Metric;
+
+// Compile and run the Rust blocks in the README as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

@@ -61,3 +61,21 @@ fn ivfpq_high_nprobe_recovers_topk() {
         "IVF-PQ recall@{k} at nprobe=all was {r}, expected > 0.55"
     );
 }
+
+#[test]
+fn traced_search_answers_like_search_and_reports_every_hit() {
+    let (corpus, queries) = dataset::clustered(8, 1_000, 8, 20, 0x33);
+    let mut hnsw = Hnsw::new(8, Metric::L2, HnswParams::new(8));
+    for i in 0..corpus.n {
+        hnsw.insert(corpus.get(i));
+    }
+    for q in 0..queries.n {
+        let mut seen = std::collections::HashSet::new();
+        let hits = hnsw.search_traced(queries.get(q), 10, 32, |_, id| {
+            seen.insert(id);
+        });
+        assert_eq!(hits, hnsw.search(queries.get(q), 10, 32));
+        assert!(hits.iter().all(|h| seen.contains(&h.0)));
+        assert!(seen.len() < corpus.n, "a search should not scan everything");
+    }
+}
