@@ -1,6 +1,6 @@
 //! HNSW (Hierarchical Navigable Small World) graph index.
 
-use crate::distance::{DistanceFn, Metric};
+use crate::distance::{assert_finite, DistanceFn, Metric};
 use rand::Rng;
 use rand::SeedableRng;
 use rand_pcg::Pcg64;
@@ -23,6 +23,11 @@ pub struct HnswParams {
 }
 
 impl HnswParams {
+    /// Fan-out below 2 has no finite level multiplier; very large values only waste memory.
+    fn is_valid(&self) -> bool {
+        (2..=1 << 16).contains(&self.m) && self.m0 <= 1 << 17 && (0.0..=2.0).contains(&self.ml)
+    }
+
     pub fn new(m: usize) -> Self {
         HnswParams {
             m,
@@ -92,10 +97,20 @@ pub struct Hnsw {
     entry_point: Option<u32>,
     max_layer: usize,
     rng: Pcg64,
+    /// Tombstones, one per node.
+    deleted: Vec<bool>,
+    n_deleted: usize,
 }
 
 impl Hnsw {
+    /// # Panics
+    /// If `dim` is 0, `m` is outside 2..=65536, `m0` exceeds 131072 or `ml` is outside 0..=2.
     pub fn new(dim: usize, metric: Metric, params: HnswParams) -> Self {
+        assert!(dim > 0, "dim must be at least 1");
+        assert!(
+            params.is_valid(),
+            "m must be in 2..=65536, with m0 <= 131072 and ml in 0..=2"
+        );
         Hnsw {
             dim,
             params,
@@ -106,11 +121,14 @@ impl Hnsw {
             entry_point: None,
             max_layer: 0,
             rng: Pcg64::seed_from_u64(params.seed),
+            deleted: Vec::new(),
+            n_deleted: 0,
         }
     }
 
+    /// Vectors that searches can return: everything inserted minus everything deleted.
     pub fn len(&self) -> usize {
-        self.node_levels.len()
+        self.node_levels.len() - self.n_deleted
     }
 
     pub fn is_empty(&self) -> bool {
@@ -140,11 +158,13 @@ impl Hnsw {
     /// Inserts a vector, returning its assigned node id.
     pub fn insert(&mut self, vector: &[f32]) -> u32 {
         assert_eq!(vector.len(), self.dim, "dimension mismatch");
-        let id = self.len() as u32;
+        assert_finite(vector);
+        let id = self.node_levels.len() as u32;
         self.vectors.extend_from_slice(vector);
 
         let level = self.random_level();
         self.node_levels.push(level);
+        self.deleted.push(false);
         // Any brand-new upper layer must be backfilled with an (empty) slot for every already-inserted
         // node, or a later descent that indexes links[layer][old_node] goes out of bounds.
         while self.links.len() <= level {
@@ -177,8 +197,14 @@ impl Hnsw {
         let start_layer = level.min(self.max_layer);
         let mut ep = vec![curr];
         for l in (0..=start_layer).rev() {
-            let mut found =
-                self.search_layer(vector, &ep, self.params.ef_construction, l, &mut |_, _| {});
+            let mut found = self.search_layer(
+                vector,
+                &ep,
+                self.params.ef_construction,
+                l,
+                &mut |_, _| {},
+                &mut |_| true,
+            );
             let max_conn = if l == 0 {
                 self.params.m0
             } else {
@@ -233,8 +259,10 @@ impl Hnsw {
         ef: usize,
         layer: usize,
         visit: &mut impl FnMut(usize, u32),
+        keep: &mut impl FnMut(u32) -> bool,
     ) -> Vec<Candidate> {
-        let mut visited = vec![false; self.len()];
+        // `keep` limits what is returned, not what is walked: rejected nodes still route the search.
+        let mut visited = vec![false; self.node_levels.len()];
         let mut candidates: BinaryHeap<MinCand> = BinaryHeap::new();
         let mut results: BinaryHeap<Candidate> = BinaryHeap::new();
 
@@ -245,7 +273,9 @@ impl Hnsw {
             visited[e as usize] = true;
             let de = self.d(e, query);
             candidates.push(MinCand(Candidate { dist: de, id: e }));
-            results.push(Candidate { dist: de, id: e });
+            if keep(e) {
+                results.push(Candidate { dist: de, id: e });
+            }
             if results.len() > ef {
                 results.pop();
             }
@@ -266,7 +296,9 @@ impl Hnsw {
                 let worst = results.peek().map(|x| x.dist).unwrap_or(f32::INFINITY);
                 if dd < worst || results.len() < ef {
                     candidates.push(MinCand(Candidate { dist: dd, id: nb }));
-                    results.push(Candidate { dist: dd, id: nb });
+                    if keep(nb) {
+                        results.push(Candidate { dist: dd, id: nb });
+                    }
                     if results.len() > ef {
                         results.pop();
                     }
@@ -348,9 +380,51 @@ impl Hnsw {
         query: &[f32],
         k: usize,
         ef: usize,
+        visit: impl FnMut(usize, u32),
+    ) -> Vec<(u32, f32)> {
+        self.run(query, k, ef, visit, |_| true)
+    }
+
+    /// Like [`Hnsw::search`], but returns only ids that `accept` allows. Rejected nodes are still
+    /// traversed, so the more selective the filter, the more of the graph one query walks.
+    pub fn search_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
+        accept: impl FnMut(u32) -> bool,
+    ) -> Vec<(u32, f32)> {
+        self.run(query, k, ef, |_, _| {}, accept)
+    }
+
+    /// Hide a vector from every later search. Returns false if the id is unknown or already deleted.
+    ///
+    /// The node stays in the graph as a waypoint and keeps its memory; ids are never reused. After
+    /// deleting a large share of an index, rebuild it.
+    pub fn delete(&mut self, id: u32) -> bool {
+        match self.deleted.get_mut(id as usize) {
+            Some(slot) if !*slot => {
+                *slot = true;
+                self.n_deleted += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn run(
+        &self,
+        query: &[f32],
+        k: usize,
+        ef: usize,
         mut visit: impl FnMut(usize, u32),
+        mut accept: impl FnMut(u32) -> bool,
     ) -> Vec<(u32, f32)> {
         assert_eq!(query.len(), self.dim, "dimension mismatch");
+        assert_finite(query);
+        if k == 0 || self.is_empty() {
+            return Vec::new();
+        }
         let entry = match self.entry_point {
             None => return Vec::new(),
             Some(e) => e,
@@ -363,13 +437,16 @@ impl Hnsw {
             l -= 1;
         }
         let ef = ef.max(k);
-        let mut found = self.search_layer(query, &[curr], ef, 0, &mut visit);
+        let mut keep = |id: u32| !self.deleted[id as usize] && accept(id);
+        let mut found = self.search_layer(query, &[curr], ef, 0, &mut visit, &mut keep);
         found.truncate(k);
         found.into_iter().map(|c| (c.id, c.dist)).collect()
     }
 }
 
 const HNSW_MAGIC: &[u8; 8] = b"LDSTHNSW";
+/// An index with deletions gets its own magic, so files without any keep the version 1 layout.
+const DELETED_MAGIC: &[u8; 8] = b"LDSTHNSD";
 const HNSW_FORMAT_VERSION: u32 = 1;
 
 use crate::persist::{metric_from_tag, metric_tag};
@@ -377,7 +454,12 @@ use crate::persist::{metric_from_tag, metric_tag};
 impl Hnsw {
     /// Write the index to `path` (atomically: temp file, fsync, rename).
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> crate::persist::Result<()> {
-        let mut e = crate::persist::Encoder::new(HNSW_MAGIC, HNSW_FORMAT_VERSION);
+        let magic = if self.n_deleted == 0 {
+            HNSW_MAGIC
+        } else {
+            DELETED_MAGIC
+        };
+        let mut e = crate::persist::Encoder::new(magic, HNSW_FORMAT_VERSION);
         e.u64(self.dim as u64);
         e.u8(metric_tag(self.dist.metric()));
         e.u64(self.params.m as u64);
@@ -403,6 +485,12 @@ impl Hnsw {
             None => e.u8(0),
         }
         e.u64(self.max_layer as u64);
+        if self.n_deleted > 0 {
+            let ids: Vec<u32> = (0..self.deleted.len() as u32)
+                .filter(|&i| self.deleted[i as usize])
+                .collect();
+            e.u32s(&ids);
+        }
         e.write_atomic(path.as_ref())
     }
 
@@ -410,7 +498,13 @@ impl Hnsw {
     pub fn load(path: impl AsRef<std::path::Path>) -> crate::persist::Result<Hnsw> {
         use crate::persist::{Decoder, PersistError};
         let file = std::fs::read(path.as_ref())?;
-        let mut d = Decoder::open(&file, HNSW_MAGIC, HNSW_FORMAT_VERSION)?;
+        let has_deletions = file.starts_with(DELETED_MAGIC);
+        let magic = if has_deletions {
+            DELETED_MAGIC
+        } else {
+            HNSW_MAGIC
+        };
+        let mut d = Decoder::open(&file, magic, HNSW_FORMAT_VERSION)?;
         let corrupt = |m: String| PersistError::Corrupt(m);
 
         let dim = d.u64()? as usize;
@@ -425,7 +519,16 @@ impl Hnsw {
             ml: d.f64()?,
             seed: d.u64()?,
         };
+        if !params.is_valid() {
+            return Err(corrupt(format!(
+                "parameters m={} m0={} ml={}",
+                params.m, params.m0, params.ml
+            )));
+        }
         let vectors = d.f32s()?;
+        if vectors.iter().any(|x| !x.is_finite()) {
+            return Err(corrupt("non-finite vector component".into()));
+        }
         if vectors.len() % dim != 0 {
             return Err(corrupt(format!(
                 "{} floats is not a multiple of dimension {dim}",
@@ -471,7 +574,15 @@ impl Hnsw {
             other => return Err(corrupt(format!("entry-point tag {other}"))),
         };
         let max_layer = d.u64()? as usize;
+        let deleted_ids = if has_deletions { d.u32s()? } else { Vec::new() };
         d.finish()?;
+        let mut deleted = vec![false; n];
+        for &id in &deleted_ids {
+            match deleted.get_mut(id as usize) {
+                Some(slot) if !*slot => *slot = true,
+                _ => return Err(corrupt(format!("deleted id {id} of {n}"))),
+            }
+        }
         match entry_point {
             None if n != 0 => return Err(corrupt("no entry point for a non-empty index".into())),
             Some(ep) if ep as usize >= n => {
@@ -495,6 +606,8 @@ impl Hnsw {
         index.node_levels = node_levels;
         index.entry_point = entry_point;
         index.max_layer = max_layer;
+        index.deleted = deleted;
+        index.n_deleted = deleted_ids.len();
         Ok(index)
     }
 }

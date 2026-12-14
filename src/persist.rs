@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Errors from saving or loading an index file.
 #[derive(Debug)]
@@ -143,8 +144,14 @@ impl Encoder {
     pub fn write_atomic(mut self, path: &Path) -> Result<()> {
         let crc = crc32(&self.buf);
         self.buf.extend_from_slice(&crc.to_le_bytes());
+        // Unique per save, so concurrent saves to one path never share a temporary file.
+        static SAVES: AtomicU64 = AtomicU64::new(0);
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
+        tmp.push(format!(
+            ".{}-{}.tmp",
+            std::process::id(),
+            SAVES.fetch_add(1, Ordering::Relaxed)
+        ));
         let tmp = Path::new(&tmp);
         {
             let mut f = File::create(tmp)?;

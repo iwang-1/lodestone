@@ -60,10 +60,13 @@ impl DistanceFn {
         }
     }
 
-    /// Distance between two equal-length vectors. Panics in debug builds on a length mismatch.
+    /// Distance between two equal-length vectors.
+    ///
+    /// # Panics
+    /// If the lengths differ. The SIMD kernels read `a.len()` floats from both slices.
     #[inline]
     pub fn distance(&self, a: &[f32], b: &[f32]) -> f32 {
-        debug_assert_eq!(a.len(), b.len());
+        assert_eq!(a.len(), b.len(), "vector length mismatch");
         match self.backend {
             Backend::Scalar => scalar_distance(self.metric, a, b),
             #[cfg(target_arch = "x86_64")]
@@ -97,6 +100,14 @@ fn detect_backend() -> Backend {
         }
     }
     Backend::Scalar
+}
+
+/// NaN and infinity would break the ordering every index depends on, so they are refused at the door.
+pub(crate) fn assert_finite(v: &[f32]) {
+    assert!(
+        v.iter().all(|x| x.is_finite()),
+        "vector components must be finite"
+    );
 }
 
 #[inline]

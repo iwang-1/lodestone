@@ -38,6 +38,8 @@ the true nearest neighbors that a search returns.
 - **NEON kernels:** 6.0x to 11.7x faster per distance call than scalar code on
   an M3 Max, and HNSW builds in 8.9 s instead of 30.3 s.
   [Details](#apple-silicon-neon)
+- **Tested against an exact oracle:** randomized tests, hostile index files and
+  edge inputs found six bugs, now fixed. [The list](#bugs-the-tests-found)
 - **Persistence:** an HNSW index reloads in about 90 ms instead of being rebuilt
   in 9.4 s. [Details](#persistence)
 
@@ -97,6 +99,26 @@ for i in 0..100 {
 let hits = index.search(&[41.9, 0.0, 0.0, 0.0], 3, 64);
 assert_eq!(hits[0].0, 42);
 ```
+
+HNSW also supports deletion and filtered search:
+
+```rust
+use lodestone::index::{Hnsw, HnswParams};
+use lodestone::Metric;
+
+let mut index = Hnsw::new(1, Metric::L2, HnswParams::new(16));
+for i in 0..100 {
+    index.insert(&[i as f32]);
+}
+index.delete(42);
+assert_eq!(index.search(&[42.0], 1, 64)[0].0, 41);
+let even = index.search_filtered(&[42.0], 2, 64, |id| id % 2 == 0);
+assert_eq!((even[0].0, even[1].0), (40, 44));
+```
+
+A deleted or rejected node still routes the search, so results stay connected.
+The cost: a very selective filter walks much of the graph, and deletion frees no
+memory. Rebuild after deleting a large share.
 
 Run the benchmarks:
 
@@ -220,10 +242,12 @@ Raw output:
 | IVF-PQ | 3.9 to 4.0 s | 91 to 100 ms | 71 to 75 ms | 26.4 MiB |
 
 The [file format](src/persist.rs) is a magic number, a version, a little-endian
-body and a CRC-32.
+body and a CRC-32. An HNSW file with deletions has its own magic number, so
+files without any keep the original layout.
 
 - **Crash safe:** `save` writes a temporary file, fsyncs and renames it, so an
-  interrupted save leaves the old index intact.
+  interrupted save leaves the old index intact. Concurrent saves to one path
+  each use their own temporary file.
 - **Damaged files fail loudly:** `load` checks the checksum and then the
   structure (link ranges, layer counts, one posting per id).
 - **Growth continues exactly:** inserting after a reload produces the same bytes
@@ -237,10 +261,12 @@ cargo test --release
 
 | What is checked | Where |
 |---|---|
-| SIMD kernels match scalar on 200 random pairs at each of 17 dimensions, within `atol=1e-3`, `rtol=1e-4` | [differential.rs](tests/differential.rs) |
-| HNSW and IVF-PQ stay above loose recall floors against exact search | [recall.rs](tests/recall.rs) |
-| Round trips are bit-exact; truncated, bit-flipped and structurally invalid files are rejected | [persistence.rs](tests/persistence.rs) |
-| Codes-only, external re-ranking and filtered search agree with a full-probe oracle | [compact.rs](tests/compact.rs) |
+| Randomized brute force, HNSW, IVF-PQ, filtering and deletion agree with an independent scalar oracle | [properties.rs](tests/properties.rs) |
+| SIMD equals scalar at every length from 0 to 300 and four alignments, plus random pairs and extreme values | [kernels.rs](tests/kernels.rs), [differential.rs](tests/differential.rs) |
+| Every truncation and byte flip is rejected; damaged files with a recomputed checksum never panic or abort | [corruption.rs](tests/corruption.rs) |
+| Round trips are bit-exact and growth after a reload is identical | [persistence.rs](tests/persistence.rs) |
+| HNSW and IVF-PQ stay above loose recall floors | [recall.rs](tests/recall.rs) |
+| Codes-only, external re-ranking and filtered IVF-PQ agree with a full-probe oracle | [compact.rs](tests/compact.rs) |
 | Published recall, file sizes and both figures still reproduce | [check_results.sh](scripts/check_results.sh) |
 
 [CI](.github/workflows/ci.yml) runs formatting, clippy with warnings denied, the
@@ -248,12 +274,28 @@ tests and the reproduction check on Linux x86_64 and Apple Silicon. GitHub's
 x86_64 runners may lack AVX-512, in which case CI covers only the scalar path
 there; run the tests on an AVX-512 host to exercise those kernels.
 
+### Bugs the tests found
+
+| Bug | Effect before the fix |
+|---|---|
+| `DistanceFn::distance` checked lengths only in debug builds | Out-of-bounds read from safe code in release builds |
+| HNSW `load` trusted the stored parameters | A crafted file aborted the process on a 70 TB allocation |
+| `m = 1` was accepted | Infinite level multiplier |
+| NaN and infinite components were accepted | Distances with no usable order |
+| Every save used the same temporary file name | Concurrent saves to one path failed |
+| `recall_at_k` divided by `k` even with fewer than `k` true neighbors | A perfect answer scored 0.2 |
+
+The fixes are assertions or load errors. None changed a published number.
+
 ## Design boundaries
 
 - Indexes load fully into memory. No mmap, no incremental on-disk update.
-- Inserts are supported; delete, update and compaction are not. Writes need
-  `&mut self`, so there are no concurrent writers. `IvfPq::add` needs dense,
-  increasing ids.
+- HNSW supports insert and delete; IVF-PQ only insert. Neither updates or
+  compacts in place. Writes need `&mut self`, so there are no concurrent
+  writers. `IvfPq::add` needs dense, increasing ids.
+- Heavy exact duplication hurts HNSW: with `m=16`, only 33 copies of one vector
+  are reachable, however many were inserted. Deduplicate first.
+- Vector components must be finite; NaN or infinity panics.
 - The data is a seeded Gaussian mixture, so runs need no download. Real
   embeddings may behave differently.
 - k-means uses random seeding and a fixed iteration budget, which limits IVF-PQ
@@ -277,7 +319,7 @@ there; run the tests on an AVX-512 host to exercise those kernels.
 | `src/bin/bench.rs` | Recall-vs-QPS benchmark harness |
 | `src/bin/kernels.rs` | Per-call kernel cost, scalar vs SIMD |
 | `src/persist.rs` | Index file format: magic, version, CRC-32, atomic write |
-| `tests/` | SIMD, recall, persistence and compact-index tests |
+| `tests/` | Oracle, corruption, SIMD, recall, persistence and compact-index tests |
 | `benchmarks/raw/` | Committed raw benchmark output |
 
 License: [MIT](LICENSE)

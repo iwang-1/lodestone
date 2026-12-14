@@ -40,14 +40,15 @@ impl ProductQuantizer {
         }
         let metric = crate::persist::metric_from_tag(d.u8()?)?;
         let sub_dim = dim / m;
-        let mut codebooks = Vec::with_capacity(m);
+        // Not pre-sized from `m`: a damaged header must run out of bytes, not out of memory.
+        let mut codebooks = Vec::new();
         for s in 0..m {
             let book = d.f32s()?;
-            if book.len() != K * sub_dim {
+            if Some(book.len()) != K.checked_mul(sub_dim) {
                 return Err(Corrupt(format!(
                     "codebook {s} has {} floats, want {}",
                     book.len(),
-                    K * sub_dim
+                    K.saturating_mul(sub_dim)
                 )));
             }
             codebooks.push(book);

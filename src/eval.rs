@@ -2,7 +2,8 @@
 
 use std::collections::HashSet;
 
-/// Mean recall@k of `approx` result lists against `exact` result lists.
+/// Mean recall@k of `approx` result lists against `exact` result lists. A query whose exact list is
+/// shorter than `k` is scored out of that length; an empty one counts as fully recalled.
 pub fn recall_at_k(exact: &[Vec<(u32, f32)>], approx: &[Vec<(u32, f32)>], k: usize) -> f64 {
     assert_eq!(exact.len(), approx.len());
     if exact.is_empty() {
@@ -12,7 +13,11 @@ pub fn recall_at_k(exact: &[Vec<(u32, f32)>], approx: &[Vec<(u32, f32)>], k: usi
     for (e, a) in exact.iter().zip(approx.iter()) {
         let truth: HashSet<u32> = e.iter().take(k).map(|x| x.0).collect();
         let hit = a.iter().take(k).filter(|x| truth.contains(&x.0)).count();
-        total += hit as f64 / k as f64;
+        total += if truth.is_empty() {
+            1.0
+        } else {
+            hit as f64 / truth.len() as f64
+        };
     }
     total / exact.len() as f64
 }

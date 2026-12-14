@@ -1,6 +1,6 @@
 //! Exact brute-force index.
 
-use crate::distance::{DistanceFn, Metric};
+use crate::distance::{assert_finite, DistanceFn, Metric};
 use rayon::prelude::*;
 
 pub struct BruteForce {
@@ -22,6 +22,7 @@ impl BruteForce {
 
     pub fn add(&mut self, vector: &[f32]) -> u32 {
         assert_eq!(vector.len(), self.dim);
+        assert_finite(vector);
         let id = self.n as u32;
         self.vectors.extend_from_slice(vector);
         self.n += 1;
@@ -39,6 +40,7 @@ impl BruteForce {
     /// Exact top-k, computed in parallel across the corpus.
     pub fn search(&self, query: &[f32], k: usize) -> Vec<(u32, f32)> {
         assert_eq!(query.len(), self.dim);
+        assert_finite(query);
         let dim = self.dim;
         let dist = self.dist;
         let mut scored: Vec<(u32, f32)> = (0..self.n)

@@ -1,6 +1,6 @@
 //! Ivf-pq index: an inverted file over a coarse k-means quantizer, with each posting list storing PQ codes.
 
-use crate::distance::{DistanceFn, Metric};
+use crate::distance::{assert_finite, DistanceFn, Metric};
 use crate::quant::pq::ProductQuantizer;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
@@ -35,6 +35,8 @@ impl IvfPq {
         seed: u64,
     ) -> Self {
         let n = training.len() / dim;
+        assert!(nlist > 0, "nlist must be at least 1");
+        assert_finite(training);
         assert!(n >= nlist, "need >= nlist training vectors");
         let mut rng = Pcg64::seed_from_u64(seed);
 
@@ -132,6 +134,7 @@ impl IvfPq {
     /// IDs must be dense, starting at zero. The vector length must match the index dimension.
     pub fn add(&mut self, id: u32, v: &[f32]) {
         assert_eq!(v.len(), self.dim);
+        assert_finite(v);
         assert_eq!(
             id as usize, self.n,
             "expected the next sequential vector ID"
@@ -210,6 +213,7 @@ impl IvfPq {
         mut accept: impl FnMut(u32) -> bool,
     ) -> Vec<(u32, f32)> {
         assert_eq!(query.len(), self.dim);
+        assert_finite(query);
         if limit == 0 || nprobe == 0 || self.is_empty() {
             return Vec::new();
         }
