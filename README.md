@@ -335,10 +335,10 @@ cargo test --release
 
 [CI](.github/workflows/ci.yml) runs formatting, clippy with warnings denied, the
 tests and the reproduction check on Linux x86_64 and Apple Silicon. The
-`lodestone-kernels` step prints the backend it used. In the last run, ubuntu
-reported `avx512` and macOS `neon`, so both SIMD kernels run in CI. GitHub does
-not promise AVX-512 on every x86_64 runner, so the log is the evidence, not the
-config.
+`lodestone-kernels` step prints the backend it used. macOS runs report `neon`.
+GitHub's x86_64 runners vary: one run reported `avx512` and a later one
+`scalar`, so CI does not reliably cover the AVX-512 kernels. Run the tests on an
+AVX-512 host to exercise them.
 
 ### Bugs the tests found
 
