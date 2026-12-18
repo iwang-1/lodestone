@@ -172,11 +172,22 @@ impl Encoder {
 pub struct Decoder<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// The format version the file declared.
+    pub version: u32,
 }
 
 impl<'a> Decoder<'a> {
     /// Verify magic, version, and checksum, and position the decoder at the start of the body.
     pub fn open(file: &'a [u8], magic: &[u8; 8], version: u32) -> Result<Self> {
+        Self::open_versions(file, magic, version..=version)
+    }
+
+    /// [`Decoder::open`] for a format that has more than one readable version.
+    pub fn open_versions(
+        file: &'a [u8],
+        magic: &[u8; 8],
+        versions: std::ops::RangeInclusive<u32>,
+    ) -> Result<Self> {
         if file.len() < 8 || &file[..8] != magic {
             return Err(PersistError::BadMagic);
         }
@@ -191,10 +202,11 @@ impl<'a> Decoder<'a> {
         let mut d = Decoder {
             buf: content,
             pos: 8,
+            version: 0,
         };
-        let v = d.u32()?;
-        if v != version {
-            return Err(PersistError::UnsupportedVersion(v));
+        d.version = d.u32()?;
+        if !versions.contains(&d.version) {
+            return Err(PersistError::UnsupportedVersion(d.version));
         }
         Ok(d)
     }

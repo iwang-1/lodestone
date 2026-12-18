@@ -74,6 +74,11 @@ fn brute_force_matches_the_oracle() {
         });
         let got = ids(&brute.search(q, k));
         assert_eq!(got, oracle(&data, q, k, metric, |_| true), "case {case}");
+        assert_eq!(
+            brute.search_sequential(q, k),
+            brute.search(q, k),
+            "case {case}"
+        );
     }
 }
 
@@ -99,7 +104,7 @@ fn hnsw_with_an_exhaustive_beam_is_exact() {
 #[test]
 fn ivfpq_probing_and_reranking_everything_is_exact() {
     let mut rng = Pcg64::seed_from_u64(3);
-    for case in 0..12 {
+    for case in 0..16 {
         let metric = if case % 2 == 0 {
             Metric::L2
         } else {
@@ -108,7 +113,12 @@ fn ivfpq_probing_and_reranking_everything_is_exact() {
         let (dim, n) = (4 * rng.gen_range(1..5), rng.gen_range(256..600));
         let data = vectors(&mut rng, n, dim);
         let flat: Vec<f32> = data.concat();
-        let mut index = IvfPq::train(dim, 8, 4, &flat, metric, case);
+        let train = if case % 4 < 2 {
+            IvfPq::train
+        } else {
+            IvfPq::train_residual
+        };
+        let mut index = train(dim, 8, 4, &flat, metric, case);
         index.set_rerank_factor(usize::MAX);
         data.iter()
             .enumerate()
@@ -210,4 +220,36 @@ fn ivfpq_rejects_nan_training_data() {
     let mut data = vec![0.5f32; 300 * 4];
     data[7] = f32::NAN;
     IvfPq::train(4, 4, 2, &data, Metric::L2, 1);
+}
+
+#[test]
+fn residual_codes_rank_better_than_plain_codes_at_the_same_size() {
+    for metric in [Metric::L2, Metric::Ip] {
+        residual_beats_plain(metric);
+    }
+}
+
+fn residual_beats_plain(metric: Metric) {
+    let (dim, n) = (32, 6_000);
+    let (corpus, queries) = lodestone::dataset::clustered(dim, n, 16, 100, 0xBEEF);
+    let mut brute = BruteForce::new(dim, metric);
+    (0..n).for_each(|i| {
+        brute.add(corpus.get(i));
+    });
+    let truth: Vec<_> = (0..queries.n)
+        .map(|q| brute.search(queries.get(q), 10))
+        .collect();
+    let recall = |train: fn(usize, usize, usize, &[f32], Metric, u64) -> IvfPq| {
+        let mut index = train(dim, 16, 8, &corpus.data, metric, 7).into_codes_only();
+        (0..n).for_each(|i| index.add(i as u32, corpus.get(i)));
+        let found: Vec<_> = (0..queries.n)
+            .map(|q| index.search(queries.get(q), 10, 16))
+            .collect();
+        recall_at_k(&truth, &found, 10)
+    };
+    let (plain, residual) = (recall(IvfPq::train), recall(IvfPq::train_residual));
+    assert!(
+        residual > plain + 0.05,
+        "plain {plain}, residual {residual}"
+    );
 }

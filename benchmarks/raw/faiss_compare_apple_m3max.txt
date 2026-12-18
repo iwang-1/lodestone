@@ -1,0 +1,24 @@
+# host: Apple M3 Max (14 cores: 10 performance + 4 efficiency), macOS, rustc 1.100.0, RUSTFLAGS=-C target-cpu=native, other processes were running (load average at start: 9.06 9.70 10.30)
+# command: python3 benchmarks/compare/faiss_compare.py <dir from export_dataset>
+# faiss 1.16.1, numpy 2.5.5, one thread, one query per call, median of 3 passes
+# n=50000 dim=128 queries=1000 k=10
+# exact IndexFlatL2: 1971 QPS
+hnsw build: 5.4s
+
+## faiss IndexHNSWFlat (M=16, efConstruction=200)
+| ef | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+| 16 | 0.8415 | 36979 |
+| 32 | 0.9506 | 24588 |
+| 64 | 0.9921 | 16654 |
+| 128 | 0.9990 | 9651 |
+| 256 | 0.9998 | 5662 |
+
+## faiss IndexIVFPQ (nlist=256, m=32) with exact re-ranking of 32*k (IndexRefineFlat)
+| nprobe | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+| 1 | 0.4907 | 14987 |
+| 4 | 0.9664 | 10879 |
+| 8 | 0.9999 | 9413 |
+| 16 | 1.0000 | 8023 |
+| 32 | 1.0000 | 5886 |

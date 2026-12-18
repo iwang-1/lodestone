@@ -23,30 +23,38 @@ cargo run --release --example search_trace > docs/search-trace.svg
 
 ## Results at a glance
 
-50,000 synthetic 128-d vectors, 1,000 queries, top 10. Recall is the share of
-the true nearest neighbors that a search returns.
+50,000 synthetic 128-d vectors, 1,000 queries, top 10, one core of an Apple M3
+Max. Recall is the share of the true nearest neighbors a search returns. Speeds
+are the median of three runs on a busy machine, so read them as rough.
 
-- **Graph search:** HNSW finds 97.6% of the true neighbors at about 31,800
-  queries per second on one Xeon core. The exact scan, using all 48 vCPU, does
-  about 970. [Table](#throughput-and-recall)
+- **Graph search:** HNSW finds 97.6% of the true neighbors at about 21,000
+  queries per second. Checking every vector on one thread manages about 1,800,
+  so HNSW is 10x to 12x faster at that recall (9.7x to 12.5x across the runs).
+- **Against FAISS:** on the same data, one thread, FAISS's HNSW at `ef=64`
+  reaches 0.9921 recall at 16,654 queries per second. Lodestone at `ef=64`
+  reaches 0.9964 at 14,253. Its exact scan runs 1,971 queries per second against
+  lodestone's 1,774. [Details](#against-faiss)
 - **Compression:** IVF-PQ stores each vector in 32 bytes instead of 512. With
-  exact re-ranking it reaches 0.975 recall; without it, 0.243.
+  exact re-ranking it reaches 0.975 recall, or 1.000 with residual codes.
   [Details](#how-much-does-re-ranking-buy)
 - **Small files:** dropping the original vectors shrinks the index file 13.4x.
   If the caller supplies them at query time, results are identical to the full
   index.
-- **NEON kernels:** 6.0x to 11.7x faster per distance call than scalar code on
-  an M3 Max, and HNSW builds in 8.9 s instead of 30.3 s.
-  [Details](#apple-silicon-neon)
+- **NEON kernels:** 6.0x to 11.7x faster per distance call than scalar code, and
+  HNSW builds 3.4x faster. [Details](#apple-silicon-neon)
 - **Tested against an exact oracle:** randomized tests, hostile index files and
   edge inputs found six bugs, now fixed. [The list](#bugs-the-tests-found)
-- **Persistence:** an HNSW index reloads in about 90 ms instead of being rebuilt
-  in 9.4 s. [Details](#persistence)
+- **Persistence:** an HNSW index reloads in about 90 ms instead of being rebuilt.
+  [Details](#persistence)
+
+An earlier version of this page claimed HNSW was about 33x faster than an exact
+scan. That baseline sorted every distance instead of keeping the best ten, and
+ran on a different number of cores. The exact scan now keeps a bounded heap, and
+the comparison above uses one thread on each side.
 
 Recall and file sizes reproduce exactly, and CI checks them on every push with
 [`scripts/check_results.sh`](scripts/check_results.sh). Speeds are wall-clock
-timings from one machine each. They are not a comparison with any production
-library.
+timings and are not checked.
 
 ## Architecture
 
@@ -120,7 +128,7 @@ A deleted or rejected node still routes the search, so results stay connected.
 The cost: a very selective filter walks much of the graph, and deletion frees no
 memory. Rebuild after deleting a large share.
 
-Run the benchmarks:
+Run the benchmarks, and the same data through FAISS:
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin lodestone-bench
@@ -134,38 +142,90 @@ LODESTONE_FORCE_SCALAR=1 RUSTFLAGS="-C target-cpu=native" cargo run --release --
 RUSTFLAGS="-C target-cpu=native" cargo run --release --bin lodestone-kernels
 ```
 
+```sh
+cargo run --release --example export_dataset -- /tmp/lodestone-data
+python3 -m venv .venv && .venv/bin/pip install -r benchmarks/compare/requirements.txt
+.venv/bin/python benchmarks/compare/faiss_compare.py /tmp/lodestone-data
+```
+
 ## Throughput and recall
 
-Intel Xeon Platinum 8488C (48 vCPU, AVX-512), `rustc` 1.95.0. Queries run on one
-core; the exact scan runs in parallel on all 48 vCPU at about 970 queries per
-second. [Raw output](benchmarks/raw/bench_50k_128d.txt).
+Apple M3 Max, `rustc` 1.100.0, queries on one core, median of three runs
+([raw](benchmarks/raw/bench_50k_128d_apple_m3max_neon.txt)). Exact search on
+the same data: 1,774 queries per second on one thread, 3,029 on all cores.
 
-![recall@10 against single-core queries per second for HNSW and IVF-PQ](docs/benchmark.svg)
+![recall@10 against single-core queries per second for lodestone and FAISS](docs/benchmark.svg)
 
-The chart is drawn from that raw file by [`scripts/plot.py`](scripts/plot.py).
+The chart and these tables are produced from the raw files by
+[`scripts/plot.py`](scripts/plot.py).
 
-| HNSW `ef` | recall@10 | queries/s |
-|---:|---:|---:|
-| 16  | 0.8996 | 47,335 |
-| 32  | 0.9759 | 31,845 |
-| 64  | 0.9964 | 20,946 |
-| 128 | 1.0000 | 13,514 |
-| 256 | 1.0000 |  8,898 |
+| HNSW `ef` | recall@10 | queries/s | vs exact, one thread |
+|---:|---:|---:|---:|
+| 16  | 0.8996 | 30,937 | 17x |
+| 32  | 0.9759 | 20,970 | 12x |
+| 64  | 0.9964 | 14,253 | 8.0x |
+| 128 | 1.0000 |  9,550 | 5.4x |
+| 256 | 1.0000 |  6,721 | 3.8x |
 
 | IVF-PQ `nprobe` | recall@10 | queries/s |
 |---:|---:|---:|
-| 1  | 0.4850 | 9,797 |
-| 4  | 0.9409 | 6,128 |
-| 8  | 0.9748 | 4,110 |
-| 16 | 0.9747 | 2,305 |
-| 32 | 0.9747 | 1,229 |
+| 1  | 0.4850 | 23,409 |
+| 4  | 0.9409 | 16,545 |
+| 8  | 0.9748 | 13,260 |
+| 16 | 0.9747 |  8,339 |
+| 32 | 0.9747 |  5,387 |
 
-- At 90% recall or better, HNSW on one core is 9x to 33x faster than the exact
-  scan on all cores.
 - `nprobe=8` is the knee for IVF-PQ. Scanning more cells costs speed and adds no
   recall.
 - Parameters: 64 Gaussian clusters; HNSW `m=16`, `ef_construction=200`; IVF-PQ
   `nlist=256`, `m=32`, 20,000 training vectors, shortlist of 320.
+- An earlier run on a 48 vCPU Xeon with AVX-512
+  ([raw](benchmarks/raw/bench_50k_128d.txt)) shows the same recall columns. Its
+  exact baseline predates the heap-based scan, so it is not used for ratios.
+
+### Residual codes
+
+`IvfPq::train_residual` encodes each vector's offset from its coarse centroid
+instead of the vector. Offsets span a smaller range, so the same 32 bytes rank
+more accurately. The price is one lookup table per probed cell.
+
+| `nprobe` | recall@10 | queries/s |
+|---:|---:|---:|
+| 1  | 0.4864 | 21,349 |
+| 4  | 0.9614 |  9,054 |
+| 8  | 1.0000 |  5,571 |
+| 16 | 1.0000 |  3,045 |
+| 32 | 1.0000 |  1,600 |
+
+Plain codes are the better trade at low recall (0.9748 at 13,260 queries per
+second against 0.9614 at 9,054). Residual codes are the only way to reach full
+recall. Existing files and the default `train` are unchanged.
+
+### Against FAISS
+
+[`faiss_compare.py`](benchmarks/compare/faiss_compare.py) runs FAISS 1.16.1 on
+the same files, written by [`export_dataset`](examples/export_dataset.rs), one
+query per call on one thread, with recall measured against FAISS's own exact
+search ([raw](benchmarks/raw/faiss_compare_apple_m3max.txt)).
+
+| `ef` | lodestone recall / queries/s | FAISS recall / queries/s |
+|---:|---:|---:|
+| 16  | 0.8996 / 30,937 | 0.8415 / 36,979 |
+| 32  | 0.9759 / 20,970 | 0.9506 / 24,588 |
+| 64  | 0.9964 / 14,253 | 0.9921 / 16,654 |
+| 128 | 1.0000 /  9,550 | 0.9990 /  9,651 |
+| 256 | 1.0000 /  6,721 | 0.9998 /  5,662 |
+
+| IVF-PQ with exact re-ranking, `nprobe` | lodestone plain | lodestone residual | FAISS |
+|---:|---:|---:|---:|
+| 4 | 0.9409 / 16,545 | 0.9614 /  9,054 | 0.9664 / 10,879 |
+| 8 | 0.9748 / 13,260 | 1.0000 /  5,571 | 0.9999 /  9,413 |
+
+At equal `ef`, lodestone returns more of the true neighbors and FAISS runs
+faster, so neither dominates. FAISS's IVF-PQ is faster than lodestone's residual
+variant at the same recall. FAISS runs one query per call from Python, which
+adds overhead the Rust code does not pay. Single machine, shared with other
+processes; run the script on a quiet one before relying on the gaps.
 
 ## How much does re-ranking buy?
 
@@ -192,6 +252,8 @@ cargo run --release --example compact
 
 The API:
 
+- `IvfPq::train_residual` encodes offsets from the coarse centroid
+  ([residual codes](#residual-codes)).
 - `into_codes_only()` drops the original vectors.
 - `search_with_vectors(query, 10, 8, 320, |id| corpus.get(id as usize))`
   re-ranks from your own store.
@@ -200,8 +262,9 @@ The API:
 
 ## Apple Silicon (NEON)
 
-Apple M3 Max, `rustc` 1.94.1. Same corpus and seeds as above. The scalar column
-is the same binary with `LODESTONE_FORCE_SCALAR=1`.
+Apple M3 Max. The first table is the per-call kernel cost (`rustc` 1.94.1). The
+second is the end-to-end benchmark on the corpus above, median of three runs
+each. The scalar column is the same binary with `LODESTONE_FORCE_SCALAR=1`.
 
 | metric | dim | scalar (ns) | NEON (ns) | speedup |
 |---|---:|---:|---:|---:|
@@ -216,15 +279,16 @@ is the same binary with `LODESTONE_FORCE_SCALAR=1`.
 
 | End to end | scalar | NEON | change |
 |---|---:|---:|---:|
-| HNSW build | 30.3 s | 8.9 s | 3.4x faster |
-| HNSW `ef=32`, queries/s | 12,974 | 25,078 | 1.93x |
-| HNSW `ef=128`, queries/s | 7,103 | 11,235 | 1.58x |
-| IVF-PQ `nprobe=8`, queries/s | 5,555 | 6,934 | 1.25x |
+| HNSW build | 36.6 s | 10.7 s | 3.4x faster |
+| HNSW `ef=32`, queries/s | 10,425 | 20,970 | 2.01x |
+| HNSW `ef=128`, queries/s | 6,063 | 9,550 | 1.58x |
+| IVF-PQ `nprobe=8`, queries/s | 7,156 | 13,260 | 1.85x |
 
 - Recall is identical on both backends at every setting.
 - NEON uses four accumulators, so its lead grows with dimension. End-to-end
   gains are smaller because search also walks the graph and keeps heaps.
-- These timings predate the compact-storage change to IVF-PQ.
+- The kernel table was recorded before the exact-scan change; kernels were
+  untouched by it.
 
 Raw output:
 [kernels](benchmarks/raw/kernels_apple_m3max.txt),
@@ -270,9 +334,11 @@ cargo test --release
 | Published recall, file sizes and both figures still reproduce | [check_results.sh](scripts/check_results.sh) |
 
 [CI](.github/workflows/ci.yml) runs formatting, clippy with warnings denied, the
-tests and the reproduction check on Linux x86_64 and Apple Silicon. GitHub's
-x86_64 runners may lack AVX-512, in which case CI covers only the scalar path
-there; run the tests on an AVX-512 host to exercise those kernels.
+tests and the reproduction check on Linux x86_64 and Apple Silicon. The
+`lodestone-kernels` step prints the backend it used. In the last run, ubuntu
+reported `avx512` and macOS `neon`, so both SIMD kernels run in CI. GitHub does
+not promise AVX-512 on every x86_64 runner, so the log is the evidence, not the
+config.
 
 ### Bugs the tests found
 

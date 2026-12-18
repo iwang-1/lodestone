@@ -45,6 +45,16 @@ fn main() {
     let brute_secs = t.elapsed().as_secs_f64();
     let brute_qps = queries.n as f64 / brute_secs;
     println!("# exact brute-force oracle: {brute_qps:.0} QPS (parallel, full corpus scan)");
+    let t = Instant::now();
+    let sequential: Vec<Vec<(u32, f32)>> = (0..queries.n)
+        .map(|q| brute.search_sequential(queries.get(q), k))
+        .collect();
+    let seq_qps = queries.n as f64 / t.elapsed().as_secs_f64();
+    assert!(
+        sequential == exact,
+        "sequential scan disagrees with the parallel one"
+    );
+    println!("# exact brute-force, one thread: {seq_qps:.0} QPS (same answers)");
 
     println!("\n## HNSW (m=16)  recall@{k} vs QPS");
     println!("| ef | recall@{k} | QPS (1 core) |");
@@ -144,5 +154,33 @@ fn main() {
         let qps = queries.n as f64 / secs;
         let r = recall_at_k(&exact, &approx, k);
         println!("| {nprobe} | {:.4} | {qps:.0} |", r);
+    }
+
+    println!(
+        "\n## IVF-PQ residual codes (nlist={nlist}, m={m}, same code size)  recall@{k} vs QPS"
+    );
+    println!("| nprobe | recall@{k} | QPS (1 core) |");
+    println!("|---:|---:|---:|");
+    let t = Instant::now();
+    let mut residual =
+        IvfPq::train_residual(dim, nlist, m, &corpus.data[..train_n * dim], metric, 0x1234);
+    residual.set_rerank_factor(32);
+    for i in 0..corpus.n {
+        residual.add(i as u32, corpus.get(i));
+    }
+    eprintln!(
+        "ivfpq residual build (train + add): {:.1}s",
+        t.elapsed().as_secs_f64()
+    );
+    for &nprobe in &[1usize, 4, 8, 16, 32] {
+        let t = Instant::now();
+        let approx: Vec<Vec<(u32, f32)>> = (0..queries.n)
+            .map(|q| residual.search(queries.get(q), k, nprobe))
+            .collect();
+        let qps = queries.n as f64 / t.elapsed().as_secs_f64();
+        println!(
+            "| {nprobe} | {:.4} | {qps:.0} |",
+            recall_at_k(&exact, &approx, k)
+        );
     }
 }

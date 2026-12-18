@@ -30,13 +30,21 @@ fn hnsw_file(deletions: bool) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
-fn ivfpq_file() -> Vec<u8> {
+fn ivfpq_file(residual: bool) -> Vec<u8> {
     let data: Vec<f32> = (0..300 * 4).map(|i| (i * 37 % 101) as f32).collect();
-    let mut index = IvfPq::train(4, 4, 2, &data, Metric::L2, 3);
+    let train = if residual {
+        IvfPq::train_residual
+    } else {
+        IvfPq::train
+    };
+    let mut index = train(4, 4, 2, &data, Metric::L2, 3);
     for i in 0..40 {
         index.add(i, &data[i as usize * 4..][..4]);
     }
-    let path = tmp(&format!("seed-{:?}.ivfpq", std::thread::current().id()));
+    let path = tmp(&format!(
+        "seed-{residual}-{:?}.ivfpq",
+        std::thread::current().id()
+    ));
     index.save(&path).unwrap();
     std::fs::read(path).unwrap()
 }
@@ -72,11 +80,12 @@ fn exercise_ivfpq(path: &Path, bytes: &[u8]) -> bool {
 
 type Exercise = fn(&Path, &[u8]) -> bool;
 
-fn formats() -> [(&'static str, Vec<u8>, Exercise); 3] {
+fn formats() -> [(&'static str, Vec<u8>, Exercise); 4] {
     [
         ("hnsw", hnsw_file(false), exercise_hnsw),
         ("hnsw-deletions", hnsw_file(true), exercise_hnsw),
-        ("ivfpq", ivfpq_file(), exercise_ivfpq),
+        ("ivfpq", ivfpq_file(false), exercise_ivfpq),
+        ("ivfpq-residual", ivfpq_file(true), exercise_ivfpq),
     ]
 }
 

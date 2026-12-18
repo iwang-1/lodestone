@@ -22,6 +22,8 @@ pub struct IvfPq {
     /// Multiplier on k for the ADC shortlist before exact re-ranking.
     rerank_factor: usize,
     n: usize,
+    /// Codes describe each vector minus its coarse centroid, not the vector itself.
+    residual: bool,
 }
 
 impl IvfPq {
@@ -33,6 +35,32 @@ impl IvfPq {
         training: &[f32],
         metric: Metric,
         seed: u64,
+    ) -> Self {
+        Self::train_impl(dim, nlist, m, training, metric, seed, false)
+    }
+
+    /// Like [`IvfPq::train`], but the product quantizer encodes each vector's offset from its coarse
+    /// centroid. Offsets vary over a smaller range than the vectors, so the same code size ranks more
+    /// accurately. The cost is one lookup table per probed cell instead of one per query.
+    pub fn train_residual(
+        dim: usize,
+        nlist: usize,
+        m: usize,
+        training: &[f32],
+        metric: Metric,
+        seed: u64,
+    ) -> Self {
+        Self::train_impl(dim, nlist, m, training, metric, seed, true)
+    }
+
+    fn train_impl(
+        dim: usize,
+        nlist: usize,
+        m: usize,
+        training: &[f32],
+        metric: Metric,
+        seed: u64,
+        residual: bool,
     ) -> Self {
         let n = training.len() / dim;
         assert!(nlist > 0, "nlist must be at least 1");
@@ -50,7 +78,22 @@ impl IvfPq {
         let dist = DistanceFn::new(metric);
         lloyd_full(&training[..n * dim], dim, &mut coarse, nlist, 10, &dist);
 
-        let pq = ProductQuantizer::train(dim, m, training, metric, seed ^ 0xABCD);
+        let offsets: Vec<f32>;
+        let pq_data = if residual {
+            offsets = training[..n * dim]
+                .chunks_exact(dim)
+                .flat_map(|v| {
+                    let cell = nearest_cell(&coarse, dim, &dist, v);
+                    v.iter()
+                        .zip(&coarse[cell * dim..(cell + 1) * dim])
+                        .map(|(a, b)| a - b)
+                })
+                .collect();
+            &offsets[..]
+        } else {
+            training
+        };
+        let pq = ProductQuantizer::train(dim, m, pq_data, metric, seed ^ 0xABCD);
 
         IvfPq {
             dim,
@@ -63,6 +106,7 @@ impl IvfPq {
             raw: Some(Vec::new()),
             rerank_factor: 8,
             n: 0,
+            residual,
         }
     }
 
@@ -113,18 +157,14 @@ impl IvfPq {
         self.pq.compression_ratio()
     }
 
+    /// `v` minus the centroid of `cell`.
+    fn offset_from_cell(&self, v: &[f32], cell: usize) -> Vec<f32> {
+        let c = &self.coarse[cell * self.dim..(cell + 1) * self.dim];
+        v.iter().zip(c).map(|(a, b)| a - b).collect()
+    }
+
     fn nearest_cell(&self, v: &[f32]) -> usize {
-        let mut best = 0usize;
-        let mut best_d = f32::INFINITY;
-        for c in 0..self.nlist {
-            let cent = &self.coarse[c * self.dim..(c + 1) * self.dim];
-            let d = self.dist.distance(cent, v);
-            if d < best_d {
-                best_d = d;
-                best = c;
-            }
-        }
-        best
+        nearest_cell(&self.coarse, self.dim, &self.dist, v)
     }
 
     /// Adds a vector: assign to nearest coarse cell, store its PQ code, and
@@ -140,7 +180,11 @@ impl IvfPq {
             "expected the next sequential vector ID"
         );
         let cell = self.nearest_cell(v);
-        let codes = self.pq.encode(v);
+        let codes = if self.residual {
+            self.pq.encode(&self.offset_from_cell(v, cell))
+        } else {
+            self.pq.encode(v)
+        };
         self.lists[cell].push((id, codes));
         if let Some(raw) = self.raw.as_mut() {
             raw.extend_from_slice(v);
@@ -226,12 +270,29 @@ impl IvfPq {
         cells.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         let probe = nprobe.min(self.nlist);
 
-        let table = self.pq.adc_table(query);
+        // Plain codes and inner-product residuals share one query table. A squared-L2 residual
+        // needs a table per cell, built from the query's offset from that cell's centroid.
+        let shared =
+            (!self.residual || self.metric == Metric::Ip).then(|| self.pq.adc_table(query));
         let mut scored: Vec<(u32, f32)> = Vec::new();
-        for &(cell, _) in cells.iter().take(probe) {
+        for &(cell, cell_dist) in cells.iter().take(probe) {
+            let (own, base);
+            let table = match &shared {
+                Some(t) => t,
+                None => {
+                    own = self.pq.adc_table(&self.offset_from_cell(query, cell));
+                    &own
+                }
+            };
+            // For inner product the centroid's own score is -q.c, which `cell_dist` already holds.
+            base = if self.residual && self.metric == Metric::Ip {
+                cell_dist
+            } else {
+                0.0
+            };
             for (id, codes) in &self.lists[cell] {
                 if accept(*id) {
-                    scored.push((*id, self.pq.adc_distance(&table, codes)));
+                    scored.push((*id, base + self.pq.adc_distance(table, codes)));
                 }
             }
         }
@@ -247,6 +308,19 @@ impl IvfPq {
     pub fn metric(&self) -> Metric {
         self.metric
     }
+}
+
+fn nearest_cell(coarse: &[f32], dim: usize, dist: &DistanceFn, v: &[f32]) -> usize {
+    let mut best = 0usize;
+    let mut best_d = f32::INFINITY;
+    for (c, cent) in coarse.chunks_exact(dim).enumerate() {
+        let d = dist.distance(cent, v);
+        if d < best_d {
+            best_d = d;
+            best = c;
+        }
+    }
+    best
 }
 
 fn hit_order(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
@@ -308,7 +382,9 @@ fn lloyd_full(
 
 const IVFPQ_MAGIC: &[u8; 8] = b"LDSTIVPQ";
 const CODES_MAGIC: &[u8; 8] = b"LDSTIVPC";
+/// Version 1 files predate residual encoding; version 2 adds one flag byte after the vector count.
 const IVFPQ_FORMAT_VERSION: u32 = 1;
+const IVFPQ_RESIDUAL_VERSION: u32 = 2;
 
 impl IvfPq {
     /// Write the index to `path` (atomically: temp file, fsync, rename): the coarse centroids, the PQ
@@ -320,12 +396,21 @@ impl IvfPq {
         } else {
             CODES_MAGIC
         };
-        let mut e = crate::persist::Encoder::new(magic, IVFPQ_FORMAT_VERSION);
+        // Plain indexes keep writing version 1, so their files are byte-for-byte what they were.
+        let version = if self.residual {
+            IVFPQ_RESIDUAL_VERSION
+        } else {
+            IVFPQ_FORMAT_VERSION
+        };
+        let mut e = crate::persist::Encoder::new(magic, version);
         e.u64(self.dim as u64);
         e.u8(crate::persist::metric_tag(self.metric));
         e.u64(self.nlist as u64);
         e.u64(self.rerank_factor as u64);
         e.u64(self.n as u64);
+        if self.residual {
+            e.u8(1);
+        }
         e.f32s(&self.coarse);
         self.pq.encode_into(&mut e);
         for list in &self.lists {
@@ -346,12 +431,20 @@ impl IvfPq {
         let file = std::fs::read(path.as_ref())?;
         let compact = file.starts_with(CODES_MAGIC);
         let magic = if compact { CODES_MAGIC } else { IVFPQ_MAGIC };
-        let mut d = Decoder::open(&file, magic, IVFPQ_FORMAT_VERSION)?;
+        let mut d =
+            Decoder::open_versions(&file, magic, IVFPQ_FORMAT_VERSION..=IVFPQ_RESIDUAL_VERSION)?;
         let dim = d.u64()? as usize;
         let metric = crate::persist::metric_from_tag(d.u8()?)?;
         let nlist = d.u64()? as usize;
         let rerank_factor = d.u64()? as usize;
         let n = d.u64()? as usize;
+        let residual = match d.version {
+            IVFPQ_RESIDUAL_VERSION => match d.u8()? {
+                1 => true,
+                other => return Err(Corrupt(format!("residual flag {other}"))),
+            },
+            _ => false,
+        };
         if compact && rerank_factor != 0 {
             return Err(Corrupt("compact index cannot re-rank".into()));
         }
@@ -425,6 +518,7 @@ impl IvfPq {
             raw,
             rerank_factor,
             n,
+            residual,
         })
     }
 }

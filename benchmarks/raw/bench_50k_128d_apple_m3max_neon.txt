@@ -1,25 +1,113 @@
-# host: Apple M3 Max (14 cores: 10 performance + 4 efficiency), macOS 27, rustc 1.94.1, RUSTFLAGS=-C target-cpu=native
-# command: cargo run --release --bin lodestone-bench
+# host: Apple M3 Max (14 cores: 10 performance + 4 efficiency), macOS, rustc 1.100.0, RUSTFLAGS=-C target-cpu=native, other processes were running (load average at start: 13.55 12.14 11.23)
+# command: cargo run --release --bin lodestone-bench (3 runs, in order)
 
+## run 1
 lodestone-bench: n=50000 dim=128 queries=1000 k=10 backend=neon
-# exact brute-force oracle: 1198 QPS (parallel, full corpus scan)
+# exact brute-force oracle: 3897 QPS (parallel, full corpus scan)
+# exact brute-force, one thread: 1675 QPS (same answers)
 
 ## HNSW (m=16)  recall@10 vs QPS
 | ef | recall@10 | QPS (1 core) |
 |---:|---:|---:|
-hnsw build: 8.9s for 50000 vectors (backend=neon)
-| 16 | 0.8996 | 35156 |
-| 32 | 0.9759 | 25078 |
-| 64 | 0.9964 | 16188 |
-| 128 | 1.0000 | 11235 |
-| 256 | 1.0000 | 7925 |
+hnsw build: 16.2s for 50000 vectors (backend=neon)
+hnsw persistence: save 152 ms, load 113 ms (32.4 MiB file); reload answers identical on all 1000 queries
+| 16 | 0.8996 | 24950 |
+| 32 | 0.9759 | 16275 |
+| 64 | 0.9964 | 11713 |
+| 128 | 1.0000 | 7140 |
+| 256 | 1.0000 | 5368 |
 
 ## IVF-PQ (nlist=256, m=32, 16x compression)  recall@10 vs QPS
 | nprobe | recall@10 | QPS (1 core) |
 |---:|---:|---:|
 ivfpq compression ratio: 16.0x
-| 1 | 0.4850 | 17032 |
-| 4 | 0.9409 | 9927 |
-| 8 | 0.9748 | 6934 |
-| 16 | 0.9747 | 3949 |
-| 32 | 0.9747 | 2098 |
+ivfpq build (train + add): 5.0s; persistence: save 111 ms, load 83 ms (26.4 MiB file); reload answers identical on all 1000 queries
+| 1 | 0.4850 | 23409 |
+| 4 | 0.9409 | 16545 |
+| 8 | 0.9748 | 13280 |
+| 16 | 0.9747 | 8574 |
+| 32 | 0.9747 | 5387 |
+
+## IVF-PQ residual codes (nlist=256, m=32, same code size)  recall@10 vs QPS
+| nprobe | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+ivfpq residual build (train + add): 4.0s
+| 1 | 0.4864 | 24090 |
+| 4 | 0.9614 | 9756 |
+| 8 | 1.0000 | 6020 |
+| 16 | 1.0000 | 3230 |
+| 32 | 1.0000 | 1600 |
+
+## run 2
+lodestone-bench: n=50000 dim=128 queries=1000 k=10 backend=neon
+# exact brute-force oracle: 3029 QPS (parallel, full corpus scan)
+# exact brute-force, one thread: 1785 QPS (same answers)
+
+## HNSW (m=16)  recall@10 vs QPS
+| ef | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+hnsw build: 9.6s for 50000 vectors (backend=neon)
+hnsw persistence: save 115 ms, load 94 ms (32.4 MiB file); reload answers identical on all 1000 queries
+| 16 | 0.8996 | 34970 |
+| 32 | 0.9759 | 22366 |
+| 64 | 0.9964 | 15194 |
+| 128 | 1.0000 | 10533 |
+| 256 | 1.0000 | 6721 |
+
+## IVF-PQ (nlist=256, m=32, 16x compression)  recall@10 vs QPS
+| nprobe | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+ivfpq compression ratio: 16.0x
+ivfpq build (train + add): 4.0s; persistence: save 93 ms, load 72 ms (26.4 MiB file); reload answers identical on all 1000 queries
+| 1 | 0.4850 | 24070 |
+| 4 | 0.9409 | 16932 |
+| 8 | 0.9748 | 13260 |
+| 16 | 0.9747 | 8339 |
+| 32 | 0.9747 | 5516 |
+
+## IVF-PQ residual codes (nlist=256, m=32, same code size)  recall@10 vs QPS
+| nprobe | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+ivfpq residual build (train + add): 4.4s
+| 1 | 0.4864 | 21349 |
+| 4 | 0.9614 | 9054 |
+| 8 | 1.0000 | 5571 |
+| 16 | 1.0000 | 3045 |
+| 32 | 1.0000 | 1604 |
+
+## run 3
+lodestone-bench: n=50000 dim=128 queries=1000 k=10 backend=neon
+# exact brute-force oracle: 2581 QPS (parallel, full corpus scan)
+# exact brute-force, one thread: 1774 QPS (same answers)
+
+## HNSW (m=16)  recall@10 vs QPS
+| ef | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+hnsw build: 10.7s for 50000 vectors (backend=neon)
+hnsw persistence: save 124 ms, load 99 ms (32.4 MiB file); reload answers identical on all 1000 queries
+| 16 | 0.8996 | 30937 |
+| 32 | 0.9759 | 20970 |
+| 64 | 0.9964 | 14253 |
+| 128 | 1.0000 | 9550 |
+| 256 | 1.0000 | 7172 |
+
+## IVF-PQ (nlist=256, m=32, 16x compression)  recall@10 vs QPS
+| nprobe | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+ivfpq compression ratio: 16.0x
+ivfpq build (train + add): 4.5s; persistence: save 117 ms, load 91 ms (26.4 MiB file); reload answers identical on all 1000 queries
+| 1 | 0.4850 | 16793 |
+| 4 | 0.9409 | 11788 |
+| 8 | 0.9748 | 9488 |
+| 16 | 0.9747 | 6457 |
+| 32 | 0.9747 | 3878 |
+
+## IVF-PQ residual codes (nlist=256, m=32, same code size)  recall@10 vs QPS
+| nprobe | recall@10 | QPS (1 core) |
+|---:|---:|---:|
+ivfpq residual build (train + add): 4.6s
+| 1 | 0.4864 | 18387 |
+| 4 | 0.9614 | 8145 |
+| 8 | 1.0000 | 4596 |
+| 16 | 1.0000 | 2342 |
+| 32 | 1.0000 | 1216 |

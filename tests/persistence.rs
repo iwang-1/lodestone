@@ -119,9 +119,16 @@ fn damaged_files_are_rejected_not_misread() {
 use lodestone::index::IvfPq;
 
 fn build_ivfpq(metric: Metric) -> (IvfPq, dataset::Corpus) {
+    build_ivfpq_with(metric, IvfPq::train)
+}
+
+fn build_ivfpq_with(
+    metric: Metric,
+    train: fn(usize, usize, usize, &[f32], Metric, u64) -> IvfPq,
+) -> (IvfPq, dataset::Corpus) {
     let dim = 32;
     let (corpus, queries) = dataset::clustered(dim, 3_000, 16, 100, 0x1F1F);
-    let mut idx = IvfPq::train(dim, 32, 8, &corpus.data[..2_000 * dim], metric, 0x77);
+    let mut idx = train(dim, 32, 8, &corpus.data[..2_000 * dim], metric, 0x77);
     idx.set_rerank_factor(8);
     for i in 0..corpus.n {
         idx.add(i as u32, corpus.get(i));
@@ -174,4 +181,29 @@ fn ivfpq_damaged_files_are_rejected() {
     let (hnsw, _) = build(50, 8, Metric::L2);
     hnsw.save(&bad).unwrap();
     assert!(matches!(IvfPq::load(&bad), Err(PersistError::BadMagic)));
+}
+
+#[test]
+fn residual_ivfpq_roundtrips_in_both_storage_modes() {
+    for metric in [Metric::L2, Metric::Ip] {
+        let (idx, queries) = build_ivfpq_with(metric, IvfPq::train_residual);
+        let path = tmp_path("residual.ivfpq");
+        for index in [idx.into_codes_only()] {
+            index.save(&path).unwrap();
+            let loaded = IvfPq::load(&path).unwrap();
+            for q in 0..queries.n {
+                assert_eq!(
+                    index.search(queries.get(q), 10, 8),
+                    loaded.search(queries.get(q), 10, 8)
+                );
+            }
+        }
+        let (idx, queries) = build_ivfpq_with(metric, IvfPq::train_residual);
+        idx.save(&path).unwrap();
+        let loaded = IvfPq::load(&path).unwrap();
+        assert_eq!(
+            idx.search(queries.get(0), 10, 8),
+            loaded.search(queries.get(0), 10, 8)
+        );
+    }
 }
